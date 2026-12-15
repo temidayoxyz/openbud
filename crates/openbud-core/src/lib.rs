@@ -29,11 +29,20 @@ impl OpenBudEngine {
         workspace_dir: PathBuf,
         opencode_port: u16,
     ) -> Result<Self> {
+        Self::init_inner(data_dir, workspace_dir, opencode_port, true).await
+    }
+
+    async fn init_inner(
+        data_dir: PathBuf,
+        workspace_dir: PathBuf,
+        opencode_port: u16,
+        allow_spawn: bool,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let db = Database::open(&data_dir.join("openbud.db"))?;
         let memory = MemoryStore::new(data_dir.join("memory"))?;
         let opencode_url = format!("http://127.0.0.1:{}", opencode_port);
-        let opencode = OpenCodeClient::new(opencode_url.clone());
+        let opencode = OpenCodeClient::new(opencode_url.clone(), allow_spawn);
         let (events, _) = broadcast::channel(256);
 
         let paused = db.is_kill_switch_paused().unwrap_or(false);
@@ -138,7 +147,38 @@ impl OpenBudEngine {
             agent.system_prompt, memory_context, req.content
         );
 
-        let (reply_text, session_id) = self.invoke_agent_runtime(&agent, &full_prompt).await;
+        let (reply_text, session_id) = match self.invoke_agent_runtime(&agent, &full_prompt).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Truthful failure: never fabricate an assistant reply. Record a
+                // system error card + audit, reset agent state, propagate the error.
+                let err_text =
+                    format!("⚠ This turn failed and was not executed by the agent.\n\n{e}");
+                if let Ok(err_msg) =
+                    self.db
+                        .add_message(agent_id, "system", &err_text, Some("error"), None)
+                {
+                    let _ = self.events.send(ServerEvent::MessageCreated(err_msg));
+                }
+                if let Some(updated_agent) = self
+                    .db
+                    .update_agent_runtime(agent_id, "idle", None, None, 0)
+                    .ok()
+                    .flatten()
+                {
+                    let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+                }
+                if let Ok(audit) = self.db.add_audit(
+                    Some(agent_id),
+                    "turn_failed",
+                    &format!("{} turn failed", agent.name),
+                    Some(&truncate_preview(&e.to_string())),
+                ) {
+                    let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                }
+                return Err(e);
+            }
+        };
 
         let assistant_msg = self
             .db
@@ -172,39 +212,38 @@ impl OpenBudEngine {
         &self,
         agent: &Agent,
         full_prompt: &str,
-    ) -> (String, Option<String>) {
-        if self.opencode.health_check().await {
-            let mut session_id = agent.opencode_session_id.clone();
-            if session_id.is_none() {
-                if let Ok(new_id) = self
-                    .opencode
-                    .create_session(&format!("OpenBud · {}", agent.name))
-                    .await
-                {
-                    session_id = Some(new_id);
-                }
-            }
-            if let Some(ref sid) = session_id {
-                match self.opencode.send_prompt(sid, full_prompt).await {
-                    Ok(text) => return (text, session_id),
-                    Err(e) => {
-                        tracing::warn!("OpenCode prompt failed, using local fallback: {}", e);
-                    }
-                }
-            }
+    ) -> Result<(String, Option<String>)> {
+        let workspace_dir = self.status.read().await.workspace_dir.clone();
+        let (connected, err) = self
+            .opencode
+            .ensure_running(self.opencode_port, &workspace_dir)
+            .await;
+        if !connected {
+            return Err(anyhow!(
+                "OpenCode runtime unreachable at {}: {}. The turn was NOT executed — check that OpenCode is installed and authenticated, then retry.",
+                self.opencode.base_url(),
+                err.unwrap_or_else(|| "no error detail".to_string())
+            ));
         }
 
-        // Local fallback response when OpenCode daemon isn't authenticated or running
-        let goals = self.db.list_goals(Some(&agent.id)).unwrap_or_default();
-        let routines = self.db.list_routines(Some(&agent.id)).unwrap_or_default();
-        let active_routines = routines.iter().filter(|r| r.enabled).count();
-        let fallback = format!(
-            "Got it — I've noted that in my local context ({} active goals, {} active routines).\n\n*Note: OpenCode runtime (`{}`) is currently in local fallback mode. Once `opencode serve` is authenticated and reachable, I'll route tool calls and full agent sessions directly through it.*",
-            goals.len(),
-            active_routines,
-            self.opencode.base_url()
-        );
-        (fallback, agent.opencode_session_id.clone())
+        let mut session_id = agent.opencode_session_id.clone();
+        if session_id.is_none() {
+            let new_id = self
+                .opencode
+                .create_session(&format!("OpenBud · {}", agent.name))
+                .await
+                .map_err(|e| anyhow!("Failed to create OpenCode session: {e}"))?;
+            session_id = Some(new_id);
+        }
+        let sid = session_id
+            .clone()
+            .ok_or_else(|| anyhow!("OpenCode session id missing after creation"))?;
+        let text = self
+            .opencode
+            .send_prompt(&sid, full_prompt)
+            .await
+            .map_err(|e| anyhow!("OpenCode prompt failed: {e}"))?;
+        Ok((text, session_id))
     }
 
     pub async fn run_routine_now(&self, routine_id: &str) -> Result<Routine> {
@@ -235,7 +274,41 @@ impl OpenBudEngine {
             "{}\n\n[Scheduled Routine: {}]\n{}",
             agent.system_prompt, routine.title, routine.prompt
         );
-        let (reply, session_id) = self.invoke_agent_runtime(&agent, &prompt).await;
+        let (reply, session_id) = match self.invoke_agent_runtime(&agent, &prompt).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Truthful failure: surface a needs-input task + audit, advance the
+                // schedule once (retry policy arrives with scheduler v2), propagate.
+                let task = self.db.upsert_task(
+                    &agent.id,
+                    &routine.title,
+                    &format!("Failed · {}", truncate_preview(&e.to_string())),
+                    "needs_input",
+                )?;
+                let _ = self.events.send(ServerEvent::TaskUpdated(task));
+                let updated_routine = self
+                    .db
+                    .mark_routine_ran(&routine.id, routine.interval_seconds)?
+                    .unwrap_or_else(|| routine.clone());
+                let _ = self
+                    .events
+                    .send(ServerEvent::RoutineUpdated(updated_routine));
+                if let Some(updated_agent) = self
+                    .db
+                    .update_agent_runtime(&agent.id, "idle", None, None, 1)?
+                {
+                    let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+                }
+                let audit = self.db.add_audit(
+                    Some(&agent.id),
+                    "routine_failed",
+                    &format!("Routine '{}' failed", routine.title),
+                    Some(&truncate_preview(&e.to_string())),
+                )?;
+                let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                return Err(e);
+            }
+        };
 
         let card = serde_json::json!({
             "title": format!("Routine: {}", routine.title),
@@ -351,9 +424,15 @@ mod tests {
     #[tokio::test]
     async fn engine_initializes_and_dreams() {
         let tmp = TempDir::new().unwrap();
-        let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), 49999)
-            .await
-            .unwrap();
+        // Hermetic: spawn disabled + dead port, so no real OpenCode process is started.
+        let engine = OpenBudEngine::init_inner(
+            tmp.path().join("data"),
+            tmp.path().to_path_buf(),
+            49999,
+            false,
+        )
+        .await
+        .unwrap();
 
         let agents = engine.db.list_agents().unwrap();
         assert_eq!(agents.len(), 4);

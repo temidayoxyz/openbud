@@ -11,10 +11,11 @@ pub struct OpenCodeClient {
     base_url: String,
     http: Client,
     child: Arc<Mutex<Option<Child>>>,
+    allow_spawn: bool,
 }
 
 impl OpenCodeClient {
-    pub fn new(base_url: String) -> Self {
+    pub fn new(base_url: String, allow_spawn: bool) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
@@ -23,6 +24,7 @@ impl OpenCodeClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
             child: Arc::new(Mutex::new(None)),
+            allow_spawn,
         }
     }
 
@@ -34,6 +36,13 @@ impl OpenCodeClient {
     pub async fn ensure_running(&self, port: u16, workspace_dir: &str) -> (bool, Option<String>) {
         if self.health_check().await {
             return (true, None);
+        }
+
+        if !self.allow_spawn {
+            return (
+                false,
+                Some("OpenCode unreachable (spawning disabled for this profile)".to_string()),
+            );
         }
 
         // Try spawning `opencode serve --hostname 127.0.0.1 --port <port>`
@@ -79,9 +88,7 @@ impl OpenCodeClient {
 
         (
             false,
-            Some(
-                "opencode serve did not respond on health check; using local fallback".to_string(),
-            ),
+            Some("opencode serve did not respond on health check".to_string()),
         )
     }
 

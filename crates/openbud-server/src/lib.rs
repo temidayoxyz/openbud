@@ -222,7 +222,7 @@ async fn send_message(
         .send_message(&id, req)
         .await
         .map(Json)
-        .map_err(internal_err)
+        .map_err(upstream_err)
 }
 
 async fn list_goals(
@@ -301,7 +301,7 @@ async fn run_routine_now(
         .run_routine_now(&id)
         .await
         .map(Json)
-        .map_err(internal_err)
+        .map_err(upstream_err)
 }
 
 async fn list_tasks(
@@ -448,4 +448,10 @@ fn guess_mime(path: &str) -> &'static str {
 
 fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Agent-execution failures (OpenCode unreachable, prompt failed) surface as
+/// 502 so clients can distinguish "the agent could not run" from server bugs.
+fn upstream_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
+    (StatusCode::BAD_GATEWAY, e.to_string())
 }
