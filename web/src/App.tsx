@@ -10,7 +10,7 @@ import {
   Plus,
   Search,
 } from "lucide-react";
-import { api } from "./api";
+import { api, ensureApiToken } from "./api";
 import { ChatThread } from "./components/ChatThread";
 import { InspectorPane } from "./components/InspectorPane";
 import { AuditView, ConnectorsView, MemoryView } from "./components/SecondaryViews";
@@ -92,8 +92,19 @@ export default function App() {
 
   // Live SSE updates from OpenBud Rust core
   useEffect(() => {
-    const es = new EventSource("/api/events");
-    es.onmessage = (ev) => {
+    let es: EventSource | null = null;
+    let cancelled = false;
+    void (async () => {
+      let url = "/api/events";
+      try {
+        const token = await ensureApiToken();
+        url = `/api/events?token=${encodeURIComponent(token)}`;
+      } catch {
+        // Bootstrap failed; EventSource errors will surface in the UI rework.
+      }
+      if (cancelled) return;
+      es = new EventSource(url);
+      es.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data) as { type: string; data: unknown };
         if (parsed.type === "agentUpdated") {
@@ -129,8 +140,12 @@ export default function App() {
       } catch {
         // Ignore malformed keepalive frames
       }
+      };
+    })();
+    return () => {
+      cancelled = true;
+      es?.close();
     };
-    return () => es.close();
   }, [selectedAgentId]);
 
   const selectedAgent = agents.find((a) => a.id === selectedAgentId) ?? agents[0];

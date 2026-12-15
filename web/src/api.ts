@@ -11,9 +11,30 @@ import type {
   TaskItem,
 } from "./types";
 
+let cachedToken: string | null = null;
+let tokenPromise: Promise<string> | null = null;
+
+/** Fetch (once) and cache the per-launch API token from same-origin bootstrap. */
+export function ensureApiToken(): Promise<string> {
+  if (cachedToken) return Promise.resolve(cachedToken);
+  tokenPromise ??= fetch("/api/bootstrap")
+    .then(async (r) => {
+      if (!r.ok) throw new Error(`bootstrap failed: HTTP ${r.status}`);
+      const data = (await r.json()) as { token: string };
+      cachedToken = data.token;
+      return data.token;
+    })
+    .catch((e) => {
+      tokenPromise = null;
+      throw e;
+    });
+  return tokenPromise;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = await ensureApiToken();
   const res = await fetch(`/api${path}`, {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "x-openbud-token": token },
     ...init,
   });
   if (!res.ok) {

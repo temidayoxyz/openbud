@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode, Uri},
+    http::{header, Request, StatusCode, Uri},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -16,7 +17,6 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
-use tower_http::cors::CorsLayer;
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -25,6 +25,7 @@ struct WebAssets;
 #[derive(Clone)]
 pub struct AppState {
     pub engine: OpenBudEngine,
+    pub api_token: String,
 }
 
 #[derive(Deserialize)]
@@ -63,11 +64,20 @@ pub async fn start_server(
     http_port: u16,
     opencode_port: u16,
 ) -> anyhow::Result<(SocketAddr, OpenBudEngine)> {
-    let engine = OpenBudEngine::init(data_dir, workspace_dir, opencode_port).await?;
+    let engine = OpenBudEngine::init(data_dir.clone(), workspace_dir, opencode_port).await?;
     spawn_scheduler(engine.clone());
+
+    // Per-launch API token: written to the data dir for local tooling and handed
+    // to the embedded SPA via same-origin /api/bootstrap. Cross-origin browser
+    // requests are rejected by require_same_origin before this is reachable.
+    let api_token = uuid::Uuid::new_v4().to_string();
+    if let Err(e) = std::fs::write(data_dir.join("api-token.txt"), &api_token) {
+        tracing::warn!("Could not write API token file: {e}");
+    }
 
     let state = AppState {
         engine: engine.clone(),
+        api_token,
     };
     let app = build_router(state);
 
@@ -109,13 +119,111 @@ pub fn build_router(state: AppState) -> Router {
         .route("/connectors/{id}/toggle", post(toggle_connector))
         .route("/memory", get(list_memory))
         .route("/memory/{name}", put(write_memory))
-        .route("/audit", get(list_audit));
+        .route("/audit", get(list_audit))
+        .route("/bootstrap", get(get_bootstrap))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_token,
+        ))
+        .layer(middleware::from_fn(require_same_origin));
 
     Router::new()
         .nest("/api", api)
         .fallback(serve_spa)
-        .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+async fn get_bootstrap(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "token": state.api_token }))
+}
+
+/// Reject browser requests whose Origin is not this app (same-origin embedded
+/// SPA, Tauri webview, or the Vite dev server on 5173 proxied to this API).
+/// Non-browser clients send no Origin and are governed by the token check.
+async fn require_same_origin(req: Request<axum::body::Body>, next: Next) -> Response {
+    match req.headers().get(header::ORIGIN) {
+        None => next.run(req).await,
+        Some(origin) => {
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|h| h.to_str().ok());
+            if origin_allowed(origin.to_str().unwrap_or(""), host) {
+                next.run(req).await
+            } else {
+                (StatusCode::FORBIDDEN, "Cross-origin request rejected").into_response()
+            }
+        }
+    }
+}
+
+fn origin_allowed(origin: &str, host: Option<&str>) -> bool {
+    let authority = origin.split("://").nth(1).unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let (origin_host, origin_port) = split_host_port(authority);
+    if !is_loopback_host(origin_host) {
+        return false;
+    }
+    // Same authority as Host (embedded SPA/Tauri), or the Vite dev origin.
+    matches!(host, Some(h) if h == authority) || origin_port == Some(5173)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+fn split_host_port(authority: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &authority[..end + 2];
+            let port = authority[end + 2..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok());
+            return (host, port);
+        }
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => (authority, None),
+        },
+        None => (authority, None),
+    }
+}
+
+/// Every /api route except bootstrap requires the per-launch token, either as
+/// the `x-openbud-token` header or (for the EventSource SSE stream, which
+/// cannot set headers) as a `?token=` query parameter on /events only.
+async fn require_api_token(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    if path.ends_with("/bootstrap") {
+        return next.run(req).await;
+    }
+    let mut provided: Option<&str> = req
+        .headers()
+        .get("x-openbud-token")
+        .and_then(|v| v.to_str().ok());
+    if provided.is_none() && path.ends_with("/events") {
+        if let Some(q) = req.uri().query() {
+            for pair in q.split('&') {
+                if let Some(v) = pair.strip_prefix("token=") {
+                    provided = Some(v);
+                    break;
+                }
+            }
+        }
+    }
+    if provided == Some(state.api_token.as_str()) {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "Missing or invalid API token").into_response()
+    }
 }
 
 async fn get_health(State(state): State<AppState>) -> Json<RuntimeStatus> {
@@ -454,4 +562,51 @@ fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 /// 502 so clients can distinguish "the agent could not run" from server bugs.
 fn upstream_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
     (StatusCode::BAD_GATEWAY, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_allowed;
+
+    #[test]
+    fn same_origin_embedded_spa_allowed() {
+        assert!(origin_allowed(
+            "http://127.0.0.1:4098",
+            Some("127.0.0.1:4098")
+        ));
+        assert!(origin_allowed(
+            "http://localhost:4098",
+            Some("localhost:4098")
+        ));
+    }
+
+    #[test]
+    fn vite_dev_origin_allowed() {
+        assert!(origin_allowed(
+            "http://127.0.0.1:5173",
+            Some("127.0.0.1:4098")
+        ));
+    }
+
+    #[test]
+    fn foreign_origin_rejected() {
+        assert!(!origin_allowed(
+            "https://evil.example.com",
+            Some("127.0.0.1:4098")
+        ));
+        assert!(!origin_allowed(
+            "http://127.0.0.1.evil.com:4098",
+            Some("127.0.0.1.evil.com:4098")
+        ));
+        assert!(!origin_allowed("", Some("127.0.0.1:4098")));
+        assert!(!origin_allowed("null", Some("127.0.0.1:4098")));
+    }
+
+    #[test]
+    fn loopback_other_port_rejected_unless_dev() {
+        assert!(!origin_allowed(
+            "http://127.0.0.1:9999",
+            Some("127.0.0.1:4098")
+        ));
+    }
 }
