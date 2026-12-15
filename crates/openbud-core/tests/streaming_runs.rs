@@ -43,9 +43,6 @@ async fn start_fake(mode: Mode) -> (u16, FakeState) {
             });
         }
     });
-            }
-        }
-    });
     (port, state)
 }
 
@@ -104,10 +101,7 @@ async fn send_event(state: &FakeState, event_type: &str, data: serde_json::Value
         {
             let mut guard = state.events_writer.lock().await;
             if let Some(writer) = guard.as_mut() {
-                let frame = format!(
-                    "data: {}\n\n",
-                    json!({ "type": event_type, "data": data })
-                );
+                let frame = format!("data: {}\n\n", json!({ "type": event_type, "data": data }));
                 let _ = writer.write_all(frame.as_bytes()).await;
                 let _ = writer.flush().await;
                 return;
