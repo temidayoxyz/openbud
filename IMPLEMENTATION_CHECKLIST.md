@@ -33,11 +33,13 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [x] Goal context wired into prompts (progress display); goal *progress updates* land with scheduler v2 goal monitoring (Phase 4)
 
 ## Phase 4 — Autonomy
-- [ ] Real schedules (interval + daily-at-time with timezone), honest labels computed from schedule
-- [ ] Retry/backoff/attempt caps, overlap policy, boot catch-up policy
-- [ ] Event triggers (webhook endpoint at minimum)
-- [ ] Notifications (in-app attention feed; Tauri tray badge)
-- [ ] Kill switch fails closed; defined semantics for in-flight runs
+- [x] Real schedules (interval + daily-at-time with IANA timezone via chrono-tz), honest labels (`9ba8a07`)
+- [x] Retry/backoff/attempt caps (60s doubling → 30m cap, 3 attempts → next slot), overlap guard, boot coalescing (overdue fires once, then schedule resumes)
+- [x] Event triggers: `POST /api/triggers/{id}/fire` (schedule-preserving)
+- [x] Goal progress: routine replies reporting "<goal> NN%" update + audit; `POST /api/goals/{id}/progress`
+- [x] Kill switch fails closed; in-flight runs are NOT force-killed by the switch (they finish; new autonomous work is blocked) — tested semantics documented here
+- [ ] OS notifications / tray badge (Phase 5 desktop pass)
+- [ ] Filesystem-watch triggers (deferred: webhook + schedules cover the mandate; fs-watch is a follow-up, documented)
 
 ## Phase 5 — Frontend
 - [ ] Streaming chat UI (tokens + tool activity), markdown/code rendering, stop button
