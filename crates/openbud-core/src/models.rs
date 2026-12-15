@@ -181,6 +181,7 @@ pub struct RuntimeStatus {
     pub last_error: Option<String>,
     pub kill_switch_paused: bool,
     pub workspace_dir: String,
+    pub data_dir: String,
 }
 
 /// One durable unit of agent work (a chat turn, a routine execution, or an

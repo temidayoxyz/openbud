@@ -79,6 +79,7 @@ impl OpenBudEngine {
             last_error: None,
             kill_switch_paused: paused,
             workspace_dir: workspace_str.clone(),
+            data_dir: data_dir.to_string_lossy().to_string(),
         };
 
         let engine = Self {
