@@ -28,10 +28,16 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install pnpm
         run: npm install -g pnpm
+
+      # tauri-action runs the frontend build via beforeBuildCommand, which
+      # assumes dependencies are already installed.
+      - name: Frontend install
+        working-directory: web
+        run: pnpm install --frozen-lockfile
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
