@@ -2297,7 +2297,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openbud-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "openbud-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "openbud-server",
  "tauri",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "openbud-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
