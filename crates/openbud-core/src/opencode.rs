@@ -1,11 +1,34 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
+use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+/// One frame from the `GET /api/event` stream: a `{type, data}` envelope.
+#[derive(Debug, Clone)]
+pub struct OpenCodeEvent {
+    pub event_type: String,
+    pub data: Value,
+}
+
+impl OpenCodeEvent {
+    pub fn session_id(&self) -> Option<&str> {
+        self.data
+            .get("sessionID")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                self.data
+                    .get("request")
+                    .and_then(|r| r.get("sessionID"))
+                    .and_then(|v| v.as_str())
+            })
+    }
+}
 
 #[derive(Clone)]
 pub struct OpenCodeClient {
@@ -116,8 +139,8 @@ impl OpenCodeClient {
 
     pub async fn health_check(&self) -> bool {
         let candidates = [
+            format!("{}/api/info", self.base_url),
             format!("{}/global/health", self.base_url),
-            format!("{}/session", self.base_url),
         ];
         for url in candidates {
             if let Ok(resp) = self
@@ -135,12 +158,30 @@ impl OpenCodeClient {
         false
     }
 
-    pub async fn create_session(&self, title: &str) -> Result<String> {
-        let url = format!("{}/session", self.base_url);
+    /// `GET /api/info` — the server's version string, when it reports one.
+    pub async fn info_version(&self) -> Option<String> {
+        let resp = self
+            .http
+            .get(format!("{}/api/info", self.base_url))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        body.get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    /// `POST /api/session` pinned to a workspace directory; returns the id.
+    pub async fn create_session(&self, directory: &str) -> Result<String> {
+        let url = format!("{}/api/session", self.base_url);
         let resp = self
             .http
             .post(&url)
-            .json(&json!({ "title": title }))
+            .json(&json!({ "location": { "directory": directory } }))
             .send()
             .await?;
 
@@ -157,26 +198,153 @@ impl OpenCodeClient {
             .ok_or_else(|| anyhow!("OpenCode session response missing id"))
     }
 
-    pub async fn send_prompt(&self, session_id: &str, prompt: &str) -> Result<String> {
-        let url = format!("{}/session/{}/message", self.base_url, session_id);
+    /// `POST /api/session/{id}/prompt` — enqueues one turn and returns
+    /// immediately; output and completion arrive on the event stream.
+    pub async fn prompt_async(&self, session_id: &str, text: &str) -> Result<()> {
+        let url = format!("{}/api/session/{}/prompt", self.base_url, session_id);
         let resp = self
             .http
             .post(&url)
-            .json(&json!({
-                "parts": [{ "type": "text", "text": prompt }]
-            }))
+            .json(&json!({ "text": text }))
             .send()
             .await?;
-
         if !resp.status().is_success() {
-            return Err(anyhow!("OpenCode send_prompt returned {}", resp.status()));
+            return Err(anyhow!("OpenCode prompt returned {}", resp.status()));
         }
+        Ok(())
+    }
 
-        let body: Value = resp.json().await?;
-        if let Some(text) = extract_text_from_opencode_response(&body) {
-            return Ok(text);
+    /// `POST /api/session/{id}/interrupt` — best-effort turn cancellation.
+    pub async fn interrupt(&self, session_id: &str) {
+        let _ = self
+            .http
+            .post(format!(
+                "{}/api/session/{}/interrupt",
+                self.base_url, session_id
+            ))
+            .json(&json!({}))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
+    pub async fn delete_session(&self, session_id: &str) {
+        let _ = self
+            .http
+            .delete(format!("{}/api/session/{}", self.base_url, session_id))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
+    /// `POST /api/session/{id}/model` — pin a model as `{id, providerID}`.
+    pub async fn set_model(
+        &self,
+        session_id: &str,
+        model_id: &str,
+        provider_id: &str,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/session/{}/model",
+                self.base_url, session_id
+            ))
+            .json(&json!({ "model": { "id": model_id, "providerID": provider_id } }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("OpenCode set_model returned {}", resp.status()));
         }
-        Ok(serde_json::to_string_pretty(&body)?)
+        Ok(())
+    }
+
+    /// `POST /api/session/{id}/permission/{request}/reply` — decision is
+    /// "once" | "always" | "reject". Execution resumes only when this call
+    /// succeeds; recording a decision without it would be a lie.
+    pub async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &str,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/session/{}/permission/{}/reply",
+                self.base_url, session_id, request_id
+            ))
+            .json(&json!({ "decision": decision }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "OpenCode permission reply returned {}",
+                resp.status()
+            ));
+        }
+        Ok(())
+    }
+
+    /// `GET /api/model` — catalogue entries (bare array or `{data}` envelope).
+    pub async fn list_models(&self) -> Result<Vec<Value>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/model", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("OpenCode model list returned {}", resp.status()));
+        }
+        let body: Value = resp.json().await?;
+        if let Some(arr) = body.as_array() {
+            return Ok(arr.clone());
+        }
+        if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
+            return Ok(arr.clone());
+        }
+        Ok(Vec::new())
+    }
+
+    /// `GET /api/event` — subscribe to the server event stream. The returned
+    /// channel closes when the stream ends or the server goes away.
+    pub async fn events_stream(&self) -> Result<mpsc::Receiver<OpenCodeEvent>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/event", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("OpenCode event stream returned {}", resp.status());
+        }
+        let (tx, rx) = mpsc::channel(512);
+        tokio::spawn(async move {
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            while let Some(chunk) = stream.next().await {
+                let Ok(bytes) = chunk else { break };
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(idx) = buf.find('\n') {
+                    let line: String = buf.drain(..=idx).collect();
+                    let Some(data) = line.trim().strip_prefix("data:") else {
+                        continue;
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+                        continue;
+                    };
+                    let event_type = v
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let data = v.get("data").cloned().unwrap_or(Value::Null);
+                    if tx.send(OpenCodeEvent { event_type, data }).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 
     pub fn shutdown(&self) {
@@ -192,25 +360,3 @@ impl OpenCodeClient {
 // the scheduler and HTTP state, so strong-count heuristics never fire and
 // orphan the server. Owners must call shutdown() explicitly on exit paths
 // (server main ctrl_c, Tauri tray quit).
-
-fn extract_text_from_opencode_response(body: &Value) -> Option<String> {
-    if let Some(parts) = body.get("parts").and_then(|p| p.as_array()) {
-        let texts: Vec<&str> = parts
-            .iter()
-            .filter_map(|part| {
-                if part.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    part.get("text").and_then(|t| t.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !texts.is_empty() {
-            return Some(texts.join("\n"));
-        }
-    }
-    if let Some(text) = body.get("text").and_then(|t| t.as_str()) {
-        return Some(text.to_string());
-    }
-    None
-}

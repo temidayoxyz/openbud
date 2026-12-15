@@ -558,6 +558,17 @@ impl Database {
         self.get_agent(agent_id)
     }
 
+    /// Forget a provider session id (e.g. the server that owned it was
+    /// restarted and no longer knows it). Next turn creates a fresh session.
+    pub fn clear_agent_session(&self, agent_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agents SET opencode_session_id = NULL WHERE id = ?1",
+            [agent_id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_agent_read(&self, agent_id: &str) -> Result<Option<Agent>> {
         {
             let conn = self.conn.lock().unwrap();
@@ -1255,6 +1266,68 @@ impl Database {
             [],
         )?;
         Ok(())
+    }
+
+    pub fn create_approval(
+        &self,
+        agent_id: &str,
+        title: &str,
+        description: &str,
+        action_kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<ApprovalRequest> {
+        let now = Utc::now().to_rfc3339();
+        let req = ApprovalRequest {
+            id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            action_kind: action_kind.to_string(),
+            payload: payload.clone(),
+            status: "pending".to_string(),
+            created_at: now.clone(),
+            resolved_at: None,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO approvals (id, agent_id, title, description, action_kind, payload, status, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                req.id,
+                req.agent_id,
+                req.title,
+                req.description,
+                req.action_kind,
+                serde_json::to_string(payload)?,
+                req.status,
+                req.created_at,
+                req.resolved_at
+            ],
+        )?;
+        Ok(req)
+    }
+
+    pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, description, action_kind, payload, status, created_at, resolved_at
+             FROM approvals WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            let payload_str: String = r.get(5)?;
+            Ok(ApprovalRequest {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                action_kind: r.get(4)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                status: r.get(6)?,
+                created_at: r.get(7)?,
+                resolved_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     pub fn list_pending_approvals_before(&self, before: &str) -> Result<Vec<ApprovalRequest>> {

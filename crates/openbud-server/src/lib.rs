@@ -34,6 +34,12 @@ struct AgentFilter {
 }
 
 #[derive(Deserialize)]
+struct RunFilter {
+    agent_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct ToggleBody {
     enabled: bool,
 }
@@ -120,6 +126,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/memory", get(list_memory))
         .route("/memory/{name}", put(write_memory))
         .route("/audit", get(list_audit))
+        .route("/runs", get(list_runs))
+        .route("/runs/{id}/events", get(list_run_events))
+        .route("/runs/{id}/cancel", post(cancel_run))
         .route("/bootstrap", get(get_bootstrap))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -552,6 +561,42 @@ fn guess_mime(path: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
+}
+
+async fn list_runs(
+    State(state): State<AppState>,
+    Query(q): Query<RunFilter>,
+) -> Result<Json<Vec<Run>>, (StatusCode, String)> {
+    state
+        .engine
+        .db
+        .list_runs(q.agent_id.as_deref(), q.limit.unwrap_or(50))
+        .map(Json)
+        .map_err(internal_err)
+}
+
+async fn list_run_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RunEvent>>, (StatusCode, String)> {
+    state
+        .engine
+        .db
+        .list_run_events(&id)
+        .map(Json)
+        .map_err(internal_err)
+}
+
+async fn cancel_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Option<Run>>, (StatusCode, String)> {
+    state
+        .engine
+        .cancel_run(&id)
+        .await
+        .map(Json)
+        .map_err(internal_err)
 }
 
 fn internal_err<E: std::fmt::Display>(e: E) -> (StatusCode, String) {

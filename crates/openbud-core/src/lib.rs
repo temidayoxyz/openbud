@@ -8,10 +8,13 @@ use anyhow::{anyhow, Result};
 use db::Database;
 use memory::MemoryStore;
 use models::*;
-use opencode::OpenCodeClient;
+use opencode::{OpenCodeClient, OpenCodeEvent};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct OpenBudEngine {
@@ -21,6 +24,15 @@ pub struct OpenBudEngine {
     pub events: broadcast::Sender<ServerEvent>,
     status: Arc<RwLock<RuntimeStatus>>,
     opencode_port: u16,
+    data_dir: PathBuf,
+    /// Per-workspace OpenCode servers: workspace key -> (client, port).
+    /// Seeded with the default workspace backed by `opencode` above.
+    pool: Arc<Mutex<HashMap<String, (Arc<OpenCodeClient>, u16)>>>,
+    next_port: Arc<Mutex<u16>>,
+    /// Per-agent execution locks: one run at a time per agent.
+    agent_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Live cancellation flags by run id.
+    run_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl OpenBudEngine {
@@ -55,19 +67,28 @@ impl OpenBudEngine {
             opencode_version: None,
             last_error: None,
             kill_switch_paused: paused,
-            workspace_dir: workspace_str,
+            workspace_dir: workspace_str.clone(),
         };
 
         let engine = Self {
             db,
             memory,
-            opencode,
+            opencode: opencode.clone(),
             events,
             status: Arc::new(RwLock::new(status)),
             opencode_port,
+            pool: Arc::new(Mutex::new(HashMap::from([(
+                workspace_str.clone(),
+                (Arc::new(opencode), opencode_port),
+            )]))),
+            next_port: Arc::new(Mutex::new(opencode_port.saturating_add(1))),
+            agent_locks: Arc::new(Mutex::new(HashMap::new())),
+            run_cancels: Arc::new(Mutex::new(HashMap::new())),
+            data_dir,
         };
 
         engine.refresh_runtime_status().await;
+        engine.reconcile_on_boot();
         Ok(engine)
     }
 
@@ -75,6 +96,27 @@ impl OpenBudEngine {
     /// handler) must invoke this on every exit path.
     pub fn shutdown(&self) {
         self.opencode.shutdown();
+    }
+
+    /// Boot recovery: runs left queued/running/waiting by a previous process
+    /// were interrupted — mark them truthfully instead of pretending, and
+    /// reset agent statuses that may claim work is in flight.
+    fn reconcile_on_boot(&self) {
+        let stale = self.db.interrupt_stale_runs().unwrap_or_default();
+        let _ = self.db.reset_stale_agent_statuses();
+        if !stale.is_empty() {
+            if let Ok(audit) = self.db.add_audit(
+                None,
+                "recovery_reconcile",
+                &format!(
+                    "Marked {} interrupted run(s) from previous session",
+                    stale.len()
+                ),
+                None,
+            ) {
+                let _ = self.events.send(ServerEvent::AuditLogged(audit));
+            }
+        }
     }
 
     pub async fn refresh_runtime_status(&self) -> RuntimeStatus {
@@ -87,11 +129,17 @@ impl OpenBudEngine {
             .ensure_running(self.opencode_port, &workspace_dir)
             .await;
         let paused = self.db.is_kill_switch_paused().unwrap_or(false);
+        let version = if connected {
+            self.opencode.info_version().await
+        } else {
+            None
+        };
 
         let updated = {
             let mut st = self.status.write().await;
             st.opencode_connected = connected;
             st.last_error = err;
+            st.opencode_version = version;
             st.kill_switch_paused = paused;
             st.clone()
         };
@@ -135,11 +183,14 @@ impl OpenBudEngine {
         let user_msg = self
             .db
             .add_message(agent_id, "user", &req.content, None, None)?;
-        let _ = self.events.send(ServerEvent::MessageCreated(user_msg));
+        let _ = self
+            .events
+            .send(ServerEvent::MessageCreated(user_msg.clone()));
 
+        let current_status = agent.status.clone();
         if let Some(updated_agent) = self.db.update_agent_runtime(
             agent_id,
-            "working",
+            &current_status,
             None,
             Some(&truncate_preview(&req.content)),
             0,
@@ -154,103 +205,781 @@ impl OpenBudEngine {
             agent.system_prompt, memory_context, req.content
         );
 
-        let (reply_text, session_id) = match self.invoke_agent_runtime(&agent, &full_prompt).await {
-            Ok(v) => v,
-            Err(e) => {
-                // Truthful failure: never fabricate an assistant reply. Record a
-                // system error card + audit, reset agent state, propagate the error.
-                let err_text =
-                    format!("⚠ This turn failed and was not executed by the agent.\n\n{e}");
-                if let Ok(err_msg) =
-                    self.db
-                        .add_message(agent_id, "system", &err_text, Some("error"), None)
-                {
-                    let _ = self.events.send(ServerEvent::MessageCreated(err_msg));
-                }
-                if let Some(updated_agent) = self
-                    .db
-                    .update_agent_runtime(agent_id, "idle", None, None, 0)
-                    .ok()
-                    .flatten()
-                {
-                    let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
-                }
-                if let Ok(audit) = self.db.add_audit(
-                    Some(agent_id),
-                    "turn_failed",
-                    &format!("{} turn failed", agent.name),
-                    Some(&truncate_preview(&e.to_string())),
-                ) {
-                    let _ = self.events.send(ServerEvent::AuditLogged(audit));
-                }
-                return Err(e);
-            }
-        };
-
-        let assistant_msg = self
-            .db
-            .add_message(agent_id, "assistant", &reply_text, None, None)?;
-        let _ = self
-            .events
-            .send(ServerEvent::MessageCreated(assistant_msg.clone()));
-
-        if let Some(updated_agent) = self.db.update_agent_runtime(
+        // Durable run: the turn executes asynchronously (streaming events,
+        // approvals, recovery) and its outcome lands as messages + run state.
+        // This call returns once the run is queued — never blocks on the model.
+        let run = self.db.create_run(
             agent_id,
-            "idle",
-            session_id.as_deref(),
-            Some(&truncate_preview(&reply_text)),
-            0,
-        )? {
-            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
-        }
-
-        let audit = self.db.add_audit(
-            Some(agent_id),
-            "message_turn",
-            &format!("{} replied to user prompt", agent.name),
-            Some(&truncate_preview(&req.content)),
+            "chat",
+            &truncate_preview(&req.content),
+            None,
+            &truncate_preview(&full_prompt),
         )?;
-        let _ = self.events.send(ServerEvent::AuditLogged(audit));
-
-        Ok(assistant_msg)
+        let _ = self.events.send(ServerEvent::RunUpdated(run.clone()));
+        self.spawn_run(run.id, full_prompt, RunJob::Chat).await;
+        Ok(user_msg)
     }
 
-    async fn invoke_agent_runtime(
+    async fn agent_lock(&self, agent_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.agent_locks.lock().await;
+        map.entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Resolve an agent's effective workspace directory. "." and relative
+    /// paths resolve against the engine workspace; the pool keys servers by
+    /// this string so agents in different folders never share a server
+    /// (and its file tools) by accident.
+    async fn resolve_workspace(&self, agent: &Agent) -> String {
+        let raw = agent.workspace_path.trim();
+        let base = self.status.read().await.workspace_dir.clone();
+        let path = if raw.is_empty() || raw == "." {
+            PathBuf::from(&base)
+        } else {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                PathBuf::from(&base).join(p)
+            }
+        };
+        path.to_string_lossy().to_string()
+    }
+
+    async fn client_for_workspace(&self, workspace_key: &str) -> (Arc<OpenCodeClient>, u16) {
+        {
+            let pool = self.pool.lock().await;
+            if let Some(v) = pool.get(workspace_key) {
+                return v.clone();
+            }
+        }
+        let port = {
+            let mut guard = self.next_port.lock().await;
+            let p = *guard;
+            *guard = p.saturating_add(1);
+            p
+        };
+        let mut client = OpenCodeClient::new(format!("http://127.0.0.1:{port}"), true);
+        client.set_log_path(self.data_dir.join(format!("opencode-{port}.log")));
+        let entry = (Arc::new(client), port);
+        let mut pool = self.pool.lock().await;
+        pool.entry(workspace_key.to_string())
+            .or_insert(entry)
+            .clone()
+    }
+
+    fn record_run_event(&self, run_id: &str, kind: &str, payload: serde_json::Value) {
+        if let Ok(ev) = self.db.append_run_event(run_id, kind, &payload) {
+            let _ = self.events.send(ServerEvent::RunEventCreated(ev));
+        }
+    }
+
+    async fn spawn_run(&self, run_id: String, prompt: String, job: RunJob) {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.run_cancels
+            .lock()
+            .await
+            .insert(run_id.clone(), flag.clone());
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.execute_run(run_id, prompt, job, flag).await;
+        });
+    }
+
+    async fn execute_run(
         &self,
+        run_id: String,
+        prompt: String,
+        job: RunJob,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let Some(run) = self.db.get_run(&run_id).ok().flatten() else {
+            return;
+        };
+        let Some(agent) = self.db.get_agent(&run.agent_id).ok().flatten() else {
+            let e = anyhow!("Agent not found: {}", run.agent_id);
+            if let Some(updated) = self
+                .db
+                .update_run_status(&run_id, "failed", None, Some(&e.to_string()), None)
+                .ok()
+                .flatten()
+            {
+                let _ = self.events.send(ServerEvent::RunUpdated(updated));
+            }
+            self.run_cancels.lock().await.remove(&run_id);
+            return;
+        };
+
+        // Serialize execution per agent: queued runs wait here.
+        let lock = self.agent_lock(&agent.id).await;
+        let _guard = lock.lock().await;
+
+        if cancel.load(Ordering::SeqCst) {
+            self.finish_run_cancelled(&run, &agent, &job);
+            self.run_cancels.lock().await.remove(&run_id);
+            return;
+        }
+
+        if let Some(updated) = self
+            .db
+            .update_run_status(&run_id, "running", None, None, None)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "working", None, None, 0)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+        self.record_run_event(&run_id, "status", serde_json::json!({ "phase": "running" }));
+
+        match self.execute_turn(&run, &agent, &prompt, &cancel).await {
+            Ok((text, session_id)) => {
+                self.finish_run_succeeded(&run, &agent, &job, &text, session_id.as_deref())
+            }
+            Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    self.finish_run_cancelled(&run, &agent, &job);
+                } else {
+                    self.finish_run_failed(&run, &agent, &job, &e);
+                }
+            }
+        }
+        self.run_cancels.lock().await.remove(&run_id);
+    }
+
+    /// One streamed OpenCode turn. Subscribes to events before prompting so
+    /// no output is missed, then consumes until a terminal execution event.
+    /// Returns the assembled assistant text and the provider session id.
+    async fn execute_turn(
+        &self,
+        run: &Run,
         agent: &Agent,
-        full_prompt: &str,
+        prompt: &str,
+        cancel: &AtomicBool,
     ) -> Result<(String, Option<String>)> {
-        let workspace_dir = self.status.read().await.workspace_dir.clone();
-        let (connected, err) = self
-            .opencode
-            .ensure_running(self.opencode_port, &workspace_dir)
-            .await;
+        let workspace_key = self.resolve_workspace(agent).await;
+        let (client, port) = self.client_for_workspace(&workspace_key).await;
+        let (connected, err) = client.ensure_running(port, &workspace_key).await;
         if !connected {
             return Err(anyhow!(
                 "OpenCode runtime unreachable at {}: {}. The turn was NOT executed — check that OpenCode is installed and authenticated, then retry.",
-                self.opencode.base_url(),
+                client.base_url(),
                 err.unwrap_or_else(|| "no error detail".to_string())
             ));
         }
 
-        let mut session_id = agent.opencode_session_id.clone();
-        if session_id.is_none() {
-            let new_id = self
-                .opencode
-                .create_session(&format!("OpenBud · {}", agent.name))
+        let mut reused_existing = agent.opencode_session_id.is_some();
+        let mut session_id = match agent.opencode_session_id.clone() {
+            Some(s) => s,
+            None => client
+                .create_session(&workspace_key)
                 .await
-                .map_err(|e| anyhow!("Failed to create OpenCode session: {e}"))?;
-            session_id = Some(new_id);
-        }
-        let sid = session_id
-            .clone()
-            .ok_or_else(|| anyhow!("OpenCode session id missing after creation"))?;
-        let text = self
-            .opencode
-            .send_prompt(&sid, full_prompt)
+                .map_err(|e| anyhow!("Failed to create OpenCode session: {e}"))?,
+        };
+
+        // Subscribe before prompting so no early output is missed.
+        let mut events = client
+            .events_stream()
             .await
-            .map_err(|e| anyhow!("OpenCode prompt failed: {e}"))?;
-        Ok((text, session_id))
+            .map_err(|e| anyhow!("Failed to subscribe to OpenCode events: {e}"))?;
+
+        // Pin model (if configured) + enqueue. A reused session whose server
+        // was restarted may be stale: retry once on a fresh session.
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let step: Result<()> = async {
+                if let Some(model) = agent.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    let (provider, model_id) = match model.split_once('/') {
+                        Some((p, m)) => (p.to_string(), m.to_string()),
+                        None => ("opencode".to_string(), model.to_string()),
+                    };
+                    client
+                        .set_model(&session_id, &model_id, &provider)
+                        .await
+                        .map_err(|e| anyhow!("Failed to pin model {model}: {e}"))?;
+                }
+                client
+                    .prompt_async(&session_id, prompt)
+                    .await
+                    .map_err(|e| anyhow!("OpenCode prompt failed: {e}"))
+            }
+            .await;
+            match step {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    if reused_existing && attempt == 0 {
+                        let _ = self.db.clear_agent_session(&agent.id);
+                        session_id = client.create_session(&workspace_key).await.map_err(|e2| {
+                            anyhow!(
+                                "Failed to create OpenCode session after stale-session retry: {e2}"
+                            )
+                        })?;
+                        reused_existing = false;
+                        last_err = Some(e);
+                        continue;
+                    }
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        let _ = self
+            .db
+            .update_run_status(&run.id, "running", Some(&session_id), None, None);
+        self.record_run_event(
+            &run.id,
+            "status",
+            serde_json::json!({ "phase": "prompted", "sessionId": session_id }),
+        );
+
+        let mut text_by_ordinal: BTreeMap<i64, String> = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(7200);
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                client.interrupt(&session_id).await;
+                return Err(anyhow!("Run cancelled by user"));
+            }
+            if Instant::now() > deadline {
+                client.interrupt(&session_id).await;
+                return Err(anyhow!(
+                    "Run exceeded the 2-hour execution ceiling and was interrupted"
+                ));
+            }
+            let ev = match events.recv().await {
+                Some(ev) => ev,
+                None => {
+                    return Err(anyhow!(
+                        "OpenCode event stream closed before the turn completed"
+                    ))
+                }
+            };
+            let et = ev.event_type.as_str();
+
+            // Permission requests first: their session id may live inside
+            // the request envelope rather than at the top level.
+            if matches!(
+                et,
+                "permission.asked" | "session.permission.asked" | "permission.requested"
+            ) {
+                if let Some(sid) = ev.session_id() {
+                    if sid != session_id {
+                        continue;
+                    }
+                }
+                self.handle_permission_event(
+                    run,
+                    agent,
+                    &client,
+                    &workspace_key,
+                    &session_id,
+                    &ev,
+                    cancel,
+                )
+                .await?;
+                continue;
+            }
+
+            if let Some(sid) = ev.session_id() {
+                if sid != session_id {
+                    continue;
+                }
+            }
+
+            match et {
+                "session.text.delta" => {
+                    let ordinal = ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                    text_by_ordinal.entry(ordinal).or_default().push_str(delta);
+                    self.record_run_event(
+                        &run.id,
+                        "text",
+                        serde_json::json!({ "delta": delta, "ordinal": ordinal }),
+                    );
+                }
+                "session.text.ended" => {
+                    let ordinal = ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
+                        text_by_ordinal.insert(ordinal, t.to_string());
+                    }
+                }
+                "session.reasoning.delta" | "session.thinking.delta" => {
+                    let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                    self.record_run_event(
+                        &run.id,
+                        "reasoning",
+                        serde_json::json!({ "delta": delta }),
+                    );
+                }
+                "session.execution.succeeded" => {
+                    let text = text_by_ordinal
+                        .into_values()
+                        .filter(|t| !t.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.trim().is_empty() {
+                        return Err(anyhow!("OpenCode completed without producing any text"));
+                    }
+                    return Ok((text, Some(session_id)));
+                }
+                "session.execution.failed"
+                | "session.error"
+                | "session.execution.aborted"
+                | "session.execution.interrupted" => {
+                    let msg = ev
+                        .data
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .or_else(|| ev.data.get("message").and_then(|m| m.as_str()))
+                        .unwrap_or("OpenCode execution failed");
+                    return Err(anyhow!("{msg}"));
+                }
+                "session.step.ended" => {
+                    self.record_run_event(&run.id, "step", trunc_payload(&ev.data));
+                }
+                _ => {
+                    if et.contains("tool") || et.starts_with("session.") {
+                        self.record_run_event(&run.id, et, trunc_payload(&ev.data));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pause the run on an OpenCode permission request: create a real
+    /// approval row (surfaced as a chat card), wait for the user's
+    /// decision, then deliver it to OpenCode — the only place decisions are
+    /// sent, so a decision can never be delivered twice or faked.
+    async fn handle_permission_event(
+        &self,
+        run: &Run,
+        agent: &Agent,
+        client: &Arc<OpenCodeClient>,
+        workspace_key: &str,
+        session_id: &str,
+        ev: &OpenCodeEvent,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let request = ev
+            .data
+            .get("request")
+            .cloned()
+            .unwrap_or_else(|| ev.data.clone());
+        let request_id = request
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if request_id.is_empty() {
+            return Err(anyhow!(
+                "OpenCode permission request arrived without an id; refusing to continue unapproved"
+            ));
+        }
+        let permission = request
+            .get("permission")
+            .and_then(|v| v.as_str())
+            .unwrap_or("tool");
+        let patterns: Vec<String> = request
+            .get("patterns")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let action_kind = match permission {
+            "bash" | "shell" => "shell",
+            "edit" | "write" | "patch" => "file_write",
+            "external" | "network" => "external_api",
+            _ => "tool",
+        };
+        let title = format!("Approve: {permission}");
+        let description = if patterns.is_empty() {
+            format!("The agent is asking for permission to use “{permission}”.")
+        } else {
+            format!(
+                "The agent is asking for permission for {permission}: {}.",
+                patterns.join(", ")
+            )
+        };
+        let payload = serde_json::json!({
+            "permission_request_id": request_id,
+            "session_id": session_id,
+            "workspace_path": workspace_key,
+            "permission": permission,
+            "patterns": patterns,
+            "raw": trunc_payload(&request),
+        });
+        let approval =
+            self.db
+                .create_approval(&agent.id, &title, &description, action_kind, &payload)?;
+        let card = serde_json::json!({
+            "approvalId": approval.id,
+            "status": "pending",
+            "title": title,
+            "description": description,
+        });
+        if let Ok(msg) = self.db.add_message(
+            &agent.id,
+            "assistant",
+            &description,
+            Some("approval"),
+            Some(card),
+        ) {
+            let _ = self.events.send(ServerEvent::MessageCreated(msg));
+        }
+        let _ = self
+            .events
+            .send(ServerEvent::ApprovalUpdated(approval.clone()));
+        if let Some(updated) = self
+            .db
+            .update_run_status(&run.id, "waiting_approval", Some(session_id), None, None)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "needs_input", None, None, 0)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+        self.record_run_event(
+            &run.id,
+            "permission",
+            serde_json::json!({ "approvalId": approval.id, "permission": permission, "phase": "asked" }),
+        );
+
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = client
+                    .reply_permission(session_id, &request_id, "reject")
+                    .await;
+                return Err(anyhow!("Run cancelled by user"));
+            }
+            match self.db.get_approval(&approval.id) {
+                Ok(Some(current)) if current.status == "approved" => {
+                    client
+                        .reply_permission(session_id, &request_id, "once")
+                        .await
+                        .map_err(|e| anyhow!("Failed to deliver approval to OpenCode: {e}"))?;
+                    break;
+                }
+                Ok(Some(current)) if current.status == "denied" || current.status == "expired" => {
+                    client
+                        .reply_permission(session_id, &request_id, "reject")
+                        .await
+                        .map_err(|e| anyhow!("Failed to deliver denial to OpenCode: {e}"))?;
+                    break;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                Err(e) => return Err(anyhow!("Failed to read approval state: {e}")),
+            }
+        }
+
+        if let Some(updated) = self
+            .db
+            .update_run_status(&run.id, "running", Some(session_id), None, None)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "working", None, None, 0)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+        self.record_run_event(
+            &run.id,
+            "permission",
+            serde_json::json!({ "approvalId": approval.id, "phase": "resolved" }),
+        );
+        Ok(())
+    }
+
+    fn advance_routine(&self, routine_id: &str) {
+        if let Ok(Some(routine)) = self.db.get_routine(routine_id) {
+            if let Ok(Some(updated)) = self
+                .db
+                .mark_routine_ran(routine_id, routine.interval_seconds)
+            {
+                let _ = self.events.send(ServerEvent::RoutineUpdated(updated));
+            }
+        }
+    }
+
+    fn finish_run_succeeded(
+        &self,
+        run: &Run,
+        agent: &Agent,
+        job: &RunJob,
+        text: &str,
+        session_id: Option<&str>,
+    ) {
+        let (card_type, card) = match job {
+            RunJob::Chat => (None, None),
+            RunJob::Routine { routine_id } => {
+                let routine = self.db.get_routine(routine_id).ok().flatten();
+                (
+                    Some("routine"),
+                    Some(serde_json::json!({
+                        "title": format!("Routine: {}", routine.as_ref().map(|r| r.title.clone()).unwrap_or_else(|| run.title.clone())),
+                        "schedule": routine.as_ref().map(|r| r.schedule_label.clone()).unwrap_or_default(),
+                        "items": [truncate_preview(text)],
+                    })),
+                )
+            }
+        };
+        if let Ok(msg) = self
+            .db
+            .add_message(&agent.id, "assistant", text, card_type, card)
+        {
+            let _ = self.events.send(ServerEvent::MessageCreated(msg));
+        }
+        match job {
+            RunJob::Chat => {
+                if let Ok(audit) = self.db.add_audit(
+                    Some(&agent.id),
+                    "message_turn",
+                    &format!("{} replied to user prompt", agent.name),
+                    Some(&truncate_preview(&run.prompt_preview)),
+                ) {
+                    let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                }
+            }
+            RunJob::Routine { routine_id } => {
+                if let Ok(Some(routine)) = self.db.get_routine(routine_id) {
+                    let task_title = routine.title.clone();
+                    if let Ok(task) = self.db.upsert_task(
+                        &agent.id,
+                        &task_title,
+                        &format!("Completed · {}", routine.schedule_label),
+                        "ready_for_review",
+                    ) {
+                        let _ = self.events.send(ServerEvent::TaskUpdated(task));
+                    }
+                }
+                self.advance_routine(routine_id);
+                if let Ok(audit) = self.db.add_audit(
+                    Some(&agent.id),
+                    "routine_run",
+                    &format!("Executed routine '{}'", run.title),
+                    None,
+                ) {
+                    let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                }
+            }
+        }
+        if let Some(updated) = self
+            .db
+            .update_run_status(
+                &run.id,
+                "succeeded",
+                session_id,
+                None,
+                Some(&truncate_preview(text)),
+            )
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        let unread = if matches!(job, RunJob::Routine { .. }) {
+            1
+        } else {
+            0
+        };
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(
+                &agent.id,
+                "idle",
+                session_id,
+                Some(&truncate_preview(text)),
+                unread,
+            )
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+    }
+
+    fn finish_run_failed(&self, run: &Run, agent: &Agent, job: &RunJob, error: &anyhow::Error) {
+        let err_text = format!("⚠ This turn failed.\n\n{error}");
+        if let Ok(msg) = self
+            .db
+            .add_message(&agent.id, "system", &err_text, Some("error"), None)
+        {
+            let _ = self.events.send(ServerEvent::MessageCreated(msg));
+        }
+        let (audit_type, summary) = match job {
+            RunJob::Chat => ("turn_failed", format!("{} turn failed", agent.name)),
+            RunJob::Routine { routine_id } => {
+                if let Ok(task) = self.db.upsert_task(
+                    &agent.id,
+                    &run.title,
+                    &format!("Failed · {}", truncate_preview(&error.to_string())),
+                    "needs_input",
+                ) {
+                    let _ = self.events.send(ServerEvent::TaskUpdated(task));
+                }
+                self.advance_routine(routine_id);
+                ("routine_failed", format!("Routine '{}' failed", run.title))
+            }
+        };
+        if let Ok(audit) = self.db.add_audit(
+            Some(&agent.id),
+            audit_type,
+            &summary,
+            Some(&truncate_preview(&error.to_string())),
+        ) {
+            let _ = self.events.send(ServerEvent::AuditLogged(audit));
+        }
+        if let Some(updated) = self
+            .db
+            .update_run_status(
+                &run.id,
+                "failed",
+                None,
+                Some(&truncate_preview(&error.to_string())),
+                None,
+            )
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        let unread = if matches!(job, RunJob::Routine { .. }) {
+            1
+        } else {
+            0
+        };
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "idle", None, None, unread)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+    }
+
+    fn finish_run_cancelled(&self, run: &Run, agent: &Agent, job: &RunJob) {
+        if let Ok(msg) = self.db.add_message(
+            &agent.id,
+            "system",
+            "⏹ Turn cancelled.",
+            Some("cancelled"),
+            None,
+        ) {
+            let _ = self.events.send(ServerEvent::MessageCreated(msg));
+        }
+        if let RunJob::Routine { routine_id } = job {
+            self.advance_routine(routine_id);
+        }
+        if let Ok(audit) = self.db.add_audit(
+            Some(&agent.id),
+            "run_cancelled",
+            &format!("Run '{}' cancelled by user", run.title),
+            None,
+        ) {
+            let _ = self.events.send(ServerEvent::AuditLogged(audit));
+        }
+        if let Some(updated) = self
+            .db
+            .update_run_status(&run.id, "cancelled", None, None, None)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+        }
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "idle", None, None, 0)
+            .ok()
+            .flatten()
+        {
+            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        }
+    }
+
+    /// Request cancellation of a queued/running/waiting run. The executor
+    /// observes the flag, interrupts the OpenCode session, and finalizes the
+    /// run as cancelled. Returns the run's current persisted state.
+    pub async fn cancel_run(&self, run_id: &str) -> Result<Option<Run>> {
+        let run = self
+            .db
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow!("Run not found: {run_id}"))?;
+        if !matches!(
+            run.status.as_str(),
+            "queued" | "running" | "waiting_approval"
+        ) {
+            return Ok(Some(run));
+        }
+        if let Some(flag) = self.run_cancels.lock().await.get(run_id).cloned() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let (Ok(Some(agent)), Some(session_id)) = (
+            self.db.get_agent(&run.agent_id),
+            run.opencode_session_id.as_deref(),
+        ) {
+            let ws = self.resolve_workspace(&agent).await;
+            let (client, _) = self.client_for_workspace(&ws).await;
+            client.interrupt(session_id).await;
+        }
+        self.db.get_run(run_id)
+    }
+
+    /// Expire approvals that have waited too long without a decision. Runs
+    /// waiting on an expired approval are told to skip the step by their
+    /// executors (single delivery point), so this only flips state + audits.
+    pub async fn expire_stale_approvals(&self) -> Result<usize> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let stale = self.db.list_pending_approvals_before(&cutoff)?;
+        let mut count = 0;
+        for a in stale {
+            if let Ok(Some(updated)) = self.db.resolve_approval(&a.id, "expired") {
+                let _ = self
+                    .events
+                    .send(ServerEvent::ApprovalUpdated(updated.clone()));
+                if let Ok(audit) = self.db.add_audit(
+                    Some(&updated.agent_id),
+                    "approval_expired",
+                    &format!(
+                        "Approval '{}' expired without a decision; the agent was told to skip it",
+                        updated.title
+                    ),
+                    None,
+                ) {
+                    let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                }
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub async fn run_routine_now(&self, routine_id: &str) -> Result<Routine> {
@@ -270,101 +999,46 @@ impl OpenBudEngine {
             .get_agent(&routine.agent_id)?
             .ok_or_else(|| anyhow!("Agent not found for routine"))?;
 
-        if let Some(updated_agent) = self
-            .db
-            .update_agent_runtime(&agent.id, "working", None, None, 0)?
-        {
-            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
-        }
-
         let prompt = format!(
             "{}\n\n[Scheduled Routine: {}]\n{}",
             agent.system_prompt, routine.title, routine.prompt
         );
-        let (reply, session_id) = match self.invoke_agent_runtime(&agent, &prompt).await {
-            Ok(v) => v,
-            Err(e) => {
-                // Truthful failure: surface a needs-input task + audit, advance the
-                // schedule once (retry policy arrives with scheduler v2), propagate.
-                let task = self.db.upsert_task(
-                    &agent.id,
-                    &routine.title,
-                    &format!("Failed · {}", truncate_preview(&e.to_string())),
-                    "needs_input",
-                )?;
-                let _ = self.events.send(ServerEvent::TaskUpdated(task));
-                let updated_routine = self
-                    .db
-                    .mark_routine_ran(&routine.id, routine.interval_seconds)?
-                    .unwrap_or_else(|| routine.clone());
-                let _ = self
-                    .events
-                    .send(ServerEvent::RoutineUpdated(updated_routine));
-                if let Some(updated_agent) = self
-                    .db
-                    .update_agent_runtime(&agent.id, "idle", None, None, 1)?
-                {
-                    let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
-                }
-                let audit = self.db.add_audit(
-                    Some(&agent.id),
-                    "routine_failed",
-                    &format!("Routine '{}' failed", routine.title),
-                    Some(&truncate_preview(&e.to_string())),
-                )?;
-                let _ = self.events.send(ServerEvent::AuditLogged(audit));
-                return Err(e);
-            }
-        };
-
-        let card = serde_json::json!({
-            "title": format!("Routine: {}", routine.title),
-            "schedule": routine.schedule_label,
-            "items": [truncate_preview(&reply)]
-        });
-        let msg =
-            self.db
-                .add_message(&agent.id, "assistant", &reply, Some("routine"), Some(card))?;
-        let _ = self.events.send(ServerEvent::MessageCreated(msg));
-
-        let task = self.db.upsert_task(
+        // Durable run, same execution path as chat. The schedule advances
+        // when the run finishes (see finishers), never on enqueue.
+        let run = self.db.create_run(
             &agent.id,
+            "routine",
             &routine.title,
-            &format!("Ready for review · {}", routine.schedule_label),
-            "ready_for_review",
+            Some(&routine.id),
+            &truncate_preview(&prompt),
         )?;
-        let _ = self.events.send(ServerEvent::TaskUpdated(task));
-
-        let updated_routine = self
-            .db
-            .mark_routine_ran(&routine.id, routine.interval_seconds)?
-            .unwrap_or(routine);
-        let _ = self
-            .events
-            .send(ServerEvent::RoutineUpdated(updated_routine.clone()));
-
-        if let Some(updated_agent) = self.db.update_agent_runtime(
-            &agent.id,
-            "idle",
-            session_id.as_deref(),
-            Some(&truncate_preview(&reply)),
-            1,
-        )? {
-            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
-        }
-
-        let audit = self.db.add_audit(
-            Some(&agent.id),
-            "routine_run",
-            &format!("Executed routine '{}'", updated_routine.title),
-            None,
-        )?;
-        let _ = self.events.send(ServerEvent::AuditLogged(audit));
-
-        Ok(updated_routine)
+        let _ = self.events.send(ServerEvent::RunUpdated(run.clone()));
+        self.spawn_run(
+            run.id,
+            prompt,
+            RunJob::Routine {
+                routine_id: routine.id.clone(),
+            },
+        )
+        .await;
+        Ok(routine)
     }
 
     pub async fn resolve_approval(&self, id: &str, approved: bool) -> Result<ApprovalRequest> {
+        let existing = self
+            .db
+            .get_approval(id)?
+            .ok_or_else(|| anyhow!("Approval request not found: {}", id))?;
+        if existing.status != "pending" {
+            return Err(anyhow!("Approval already resolved ({})", existing.status));
+        }
+        // Live approvals are delivered to OpenCode by the waiting executor
+        // (single delivery point). This only records the decision.
+        let live = existing
+            .payload
+            .get("permission_request_id")
+            .and_then(|v| v.as_str())
+            .is_some();
         let status = if approved { "approved" } else { "denied" };
         let req = self
             .db
@@ -372,21 +1046,37 @@ impl OpenBudEngine {
             .ok_or_else(|| anyhow!("Approval request not found: {}", id))?;
         let _ = self.events.send(ServerEvent::ApprovalUpdated(req.clone()));
 
-        let reply = if approved {
-            format!("Approved **{}**. Proceeding now.", req.title)
-        } else {
-            format!("Understood — skipped **{}**.", req.title)
+        let reply = match (live, approved) {
+            (true, true) => {
+                format!(
+                    "Approved **{}** — the agent will resume this step.",
+                    req.title
+                )
+            }
+            (true, false) => {
+                format!("Denied **{}** — the agent will skip this step.", req.title)
+            }
+            (false, true) => format!(
+                "Approved **{}** (recorded; no live operation was attached).",
+                req.title
+            ),
+            (false, false) => format!(
+                "Denied **{}** (recorded; no live operation was attached).",
+                req.title
+            ),
         };
         let msg = self
             .db
             .add_message(&req.agent_id, "assistant", &reply, None, None)?;
         let _ = self.events.send(ServerEvent::MessageCreated(msg));
 
-        if let Some(updated_agent) =
-            self.db
-                .update_agent_runtime(&req.agent_id, "idle", None, Some(&reply), 0)?
-        {
-            let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+        if !live {
+            if let Some(updated_agent) =
+                self.db
+                    .update_agent_runtime(&req.agent_id, "idle", None, Some(&reply), 0)?
+            {
+                let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
+            }
         }
 
         let audit = self.db.add_audit(
@@ -411,6 +1101,26 @@ impl OpenBudEngine {
         )?;
         let _ = self.events.send(ServerEvent::AuditLogged(audit));
         Ok(file)
+    }
+}
+
+/// What a spawned run is for; determines how its outcome is surfaced
+/// (chat reply vs routine card + schedule advancement).
+enum RunJob {
+    Chat,
+    Routine { routine_id: String },
+}
+
+/// Bound the size of raw event payloads persisted on runs.
+fn trunc_payload(data: &serde_json::Value) -> serde_json::Value {
+    let s = serde_json::to_string(data).unwrap_or_default();
+    if s.chars().count() <= 4096 {
+        data.clone()
+    } else {
+        serde_json::json!({
+            "truncated": true,
+            "preview": s.chars().take(512).collect::<String>(),
+        })
     }
 }
 
