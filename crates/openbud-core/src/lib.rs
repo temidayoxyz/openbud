@@ -1519,4 +1519,40 @@ mod tests {
         // dead port it must fail truthfully rather than fabricate learnings.
         assert!(engine.trigger_dream("chief-of-staff").await.is_err());
     }
+
+    #[tokio::test]
+    async fn boot_reconciles_interrupted_runs_and_stale_statuses() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        {
+            let engine =
+                OpenBudEngine::init_inner(data.clone(), tmp.path().to_path_buf(), 49998, false)
+                    .await
+                    .unwrap();
+            let run = engine
+                .db
+                .create_run("chief-of-staff", "chat", "unfinished turn", None, "prompt")
+                .unwrap();
+            engine
+                .db
+                .update_run_status(&run.id, "running", None, None, None)
+                .unwrap();
+            engine
+                .db
+                .update_agent_runtime("chief-of-staff", "working", None, None, 0)
+                .unwrap();
+            // Engine dropped here = application shutdown mid-run.
+        }
+        let engine = OpenBudEngine::init_inner(data, tmp.path().to_path_buf(), 49998, false)
+            .await
+            .unwrap();
+        let runs = engine.db.list_runs(Some("chief-of-staff"), 5).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "interrupted");
+        assert!(runs[0].error.as_deref().unwrap_or("").contains("restart"));
+        let agent = engine.db.get_agent("chief-of-staff").unwrap().unwrap();
+        assert_eq!(agent.status, "idle", "stale working status reset on boot");
+        let audit = engine.db.list_audit_logs(10).unwrap();
+        assert!(audit.iter().any(|a| a.event_type == "recovery_reconcile"));
+    }
 }

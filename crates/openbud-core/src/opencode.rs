@@ -37,12 +37,25 @@ pub struct OpenCodeClient {
     child: Arc<Mutex<Option<Child>>>,
     allow_spawn: bool,
     log_path: Option<PathBuf>,
+    /// Per-client server password: handed to spawned servers via
+    /// OPENCODE_SERVER_PASSWORD and sent as HTTP Basic auth on requests.
+    password: String,
 }
 
 impl OpenCodeClient {
     pub fn new(base_url: String, allow_spawn: bool) -> Self {
+        let password = uuid::Uuid::new_v4().to_string();
+        let auth = format!(
+            "Basic {}",
+            base64_encode(format!("opencode:{password}").as_bytes())
+        );
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&auth) {
+            default_headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
+            .default_headers(default_headers)
             .build()
             .expect("reqwest client");
         Self {
@@ -51,6 +64,7 @@ impl OpenCodeClient {
             child: Arc::new(Mutex::new(None)),
             allow_spawn,
             log_path: None,
+            password,
         }
     }
 
@@ -81,12 +95,15 @@ impl OpenCodeClient {
         let spawn_result = {
             let mut guard = self.child.lock().unwrap();
             if guard.is_none() {
-                let mut cmd = Command::new("opencode");
-                cmd.arg("serve")
+                let (program, prefix) = resolve_opencode_program();
+                let mut cmd = Command::new(&program);
+                cmd.args(&prefix)
+                    .arg("serve")
                     .arg("--hostname")
                     .arg("127.0.0.1")
                     .arg("--port")
                     .arg(port.to_string())
+                    .env("OPENCODE_SERVER_PASSWORD", &self.password)
                     .current_dir(workspace_dir);
                 let log_stdio = |path: &PathBuf| -> Stdio {
                     match std::fs::OpenOptions::new()
@@ -170,7 +187,9 @@ impl OpenCodeClient {
             return None;
         }
         let body: Value = resp.json().await.ok()?;
-        body.get("version")
+        let inner = body.get("data").cloned().unwrap_or(body);
+        inner
+            .get("version")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
     }
@@ -192,7 +211,10 @@ impl OpenCodeClient {
             ));
         }
         let body: Value = resp.json().await?;
-        body.get("id")
+        // v2 wraps responses in a {data: ...} envelope.
+        let inner = body.get("data").cloned().unwrap_or(body);
+        inner
+            .get("id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow!("OpenCode session response missing id"))
@@ -360,3 +382,100 @@ impl OpenCodeClient {
 // the scheduler and HTTP state, so strong-count heuristics never fire and
 // orphan the server. Owners must call shutdown() explicitly on exit paths
 // (server main ctrl_c, Tauri tray quit).
+
+/// Locate the `opencode` executable. Windows npm installs expose it only as
+/// `.cmd`/`.ps1` shims, which `CreateProcess` cannot resolve by bare name —
+/// and a GUI-launched app may not even have npm on PATH. Resolution order:
+/// OPENCODE_BIN env, PATH (.exe/.cmd/.bat), %APPDATA%\npm, ~/.opencode/bin.
+/// `.cmd`/`.bat` launchers run via `cmd /c`.
+fn resolve_opencode_program() -> (String, Vec<String>) {
+    if let Ok(explicit) = std::env::var("OPENCODE_BIN") {
+        if !explicit.trim().is_empty() {
+            return (explicit, Vec::new());
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("opencode.exe"));
+            candidates.push(dir.join("opencode.cmd"));
+            candidates.push(dir.join("opencode.bat"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let npm = PathBuf::from(&appdata).join("npm");
+        candidates.push(npm.join("opencode.exe"));
+        candidates.push(npm.join("opencode.cmd"));
+        candidates.push(npm.join("opencode.bat"));
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        candidates.push(
+            PathBuf::from(&home)
+                .join(".opencode")
+                .join("bin")
+                .join("opencode.exe"),
+        );
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            let ext = cand
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if ext == "cmd" || ext == "bat" {
+                return (
+                    "cmd".to_string(),
+                    vec!["/c".to_string(), cand.to_string_lossy().to_string()],
+                );
+            }
+            return (cand.to_string_lossy().to_string(), Vec::new());
+        }
+    }
+    ("opencode".to_string(), Vec::new())
+}
+
+/// Minimal standard-alphabet Base64 encoder (avoids a dependency for the
+/// single Basic-auth use above).
+fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64_encode;
+
+    #[test]
+    fn base64_matches_reference_vector() {
+        assert_eq!(
+            base64_encode(b"opencode:test-password-123"),
+            "b3BlbmNvZGU6dGVzdC1wYXNzd29yZC0xMjM="
+        );
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+}
