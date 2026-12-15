@@ -9,10 +9,11 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [x] This checklist
 
 ## Phase 1 — P0 fixes
-- [ ] 1A Truthful failures: remove silent fallback replies (engine + routines); errors persisted/audited/surfaced
-- [ ] 1B Local API security: per-launch token on mutating routes, same-origin enforcement, remove permissive CORS
-- [ ] 1C Process lifecycle: explicit OpenCode shutdown on all exit paths; server stderr captured to log file
-- [ ] 1D Hygiene: `cargo fmt` clean; hermetic unit test (no real OpenCode spawn); `.gitignore` additions
+- [x] 1A Truthful failures: remove silent fallback replies (engine + routines); errors persisted/audited/surfaced (`1644f25`)
+- [x] 1B Local API security: per-launch token on mutating routes, same-origin enforcement, remove permissive CORS (`fab8b38`)
+- [x] 1C Process lifecycle: explicit OpenCode shutdown on all exit paths; server stderr captured to log file (`47e3e75`)
+- [x] 1D Hygiene: `cargo fmt` clean; hermetic unit test (no real OpenCode spawn); `.gitignore` additions (`74928ae`, `1644f25`)
+- [x] Bonus: fixed pre-existing desktop build breaks (workspace exclude for src-tauri, missing tauri icon) (`47e3e75`)
 
 ## Phase 2 — Execution foundation
 - [ ] Durable `runs` + `run_events` tables (versioned migrations preserving existing data)
