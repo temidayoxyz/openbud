@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +13,7 @@ pub struct OpenCodeClient {
     http: Client,
     child: Arc<Mutex<Option<Child>>>,
     allow_spawn: bool,
+    log_path: Option<PathBuf>,
 }
 
 impl OpenCodeClient {
@@ -25,11 +27,18 @@ impl OpenCodeClient {
             http,
             child: Arc::new(Mutex::new(None)),
             allow_spawn,
+            log_path: None,
         }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Where the spawned server's stdout/stderr go (appended). Set before the
+    /// client is cloned into the engine; defaults to discarding output.
+    pub fn set_log_path(&mut self, path: PathBuf) {
+        self.log_path = Some(path);
     }
 
     /// Checks whether `opencode serve` is reachable. If not, attempts to spawn it locally.
@@ -55,9 +64,22 @@ impl OpenCodeClient {
                     .arg("127.0.0.1")
                     .arg("--port")
                     .arg(port.to_string())
-                    .current_dir(workspace_dir)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .current_dir(workspace_dir);
+                let log_stdio = |path: &PathBuf| -> Stdio {
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        Ok(f) => Stdio::from(f),
+                        Err(_) => Stdio::null(),
+                    }
+                };
+                let (out_stdio, err_stdio) = match &self.log_path {
+                    Some(path) => (log_stdio(path), log_stdio(path)),
+                    None => (Stdio::null(), Stdio::null()),
+                };
+                cmd.stdout(out_stdio).stderr(err_stdio);
                 match cmd.spawn() {
                     Ok(child) => {
                         *guard = Some(child);
@@ -166,13 +188,10 @@ impl OpenCodeClient {
     }
 }
 
-impl Drop for OpenCodeClient {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.child) == 1 {
-            self.shutdown();
-        }
-    }
-}
+// No Drop-based cleanup: engine clones are held for the process lifetime by
+// the scheduler and HTTP state, so strong-count heuristics never fire and
+// orphan the server. Owners must call shutdown() explicitly on exit paths
+// (server main ctrl_c, Tauri tray quit).
 
 fn extract_text_from_opencode_response(body: &Value) -> Option<String> {
     if let Some(parts) = body.get("parts").and_then(|p| p.as_array()) {

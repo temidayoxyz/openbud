@@ -25,10 +25,11 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace_dir.join(".openbud"));
 
-    let (addr, _engine) = start_server(data_dir, workspace_dir, http_port, opencode_port).await?;
+    let (addr, engine) = start_server(data_dir, workspace_dir, http_port, opencode_port).await?;
     tracing::info!("OpenBud local web app running at http://{}", addr);
 
     tokio::signal::ctrl_c().await?;
     tracing::info!("Shutting down OpenBud...");
+    engine.shutdown();
     Ok(())
 }

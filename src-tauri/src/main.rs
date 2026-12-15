@@ -22,7 +22,7 @@ fn main() {
                 .unwrap_or_else(|_| PathBuf::from(".openbud"));
             let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-            let (addr, _engine) = tauri::async_runtime::block_on(async move {
+            let (addr, engine) = tauri::async_runtime::block_on(async move {
                 start_server(app_data, workspace_dir, 4098, 4096).await
             })?;
 
@@ -35,9 +35,10 @@ fn main() {
             let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
+            let engine_for_tray = engine.clone();
             TrayIconBuilder::new()
                 .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.show();
@@ -45,6 +46,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        engine_for_tray.shutdown();
                         app.exit(0);
                     }
                     _ => {}

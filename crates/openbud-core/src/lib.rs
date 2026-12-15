@@ -42,7 +42,8 @@ impl OpenBudEngine {
         let db = Database::open(&data_dir.join("openbud.db"))?;
         let memory = MemoryStore::new(data_dir.join("memory"))?;
         let opencode_url = format!("http://127.0.0.1:{}", opencode_port);
-        let opencode = OpenCodeClient::new(opencode_url.clone(), allow_spawn);
+        let mut opencode = OpenCodeClient::new(opencode_url.clone(), allow_spawn);
+        opencode.set_log_path(data_dir.join("opencode.log"));
         let (events, _) = broadcast::channel(256);
 
         let paused = db.is_kill_switch_paused().unwrap_or(false);
@@ -68,6 +69,12 @@ impl OpenBudEngine {
 
         engine.refresh_runtime_status().await;
         Ok(engine)
+    }
+
+    /// Kill the supervised OpenCode process. Callers (server main, Tauri quit
+    /// handler) must invoke this on every exit path.
+    pub fn shutdown(&self) {
+        self.opencode.shutdown();
     }
 
     pub async fn refresh_runtime_status(&self) -> RuntimeStatus {
