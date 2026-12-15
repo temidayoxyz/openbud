@@ -42,12 +42,14 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [ ] Filesystem-watch triggers (deferred: webhook + schedules cover the mandate; fs-watch is a follow-up, documented)
 
 ## Phase 5 — Frontend
-- [ ] Streaming chat UI (tokens + tool activity), markdown/code rendering, stop button
-- [ ] Honest loading/error/empty states; composer never loses text on failure
-- [ ] SSE resync on reconnect; approval events handled; working visibility in agent list
-- [ ] Inspector reachable at narrow widths; responsive layout; a11y (aria-labels, focus, contrast)
-- [ ] Create-agent with prompt/workspace/model; connectors surface removed or made real (removed until real)
-- [ ] Settings surface (runtime, data dir, diagnostics)
+- [x] Streaming chat UI (live preview + activity notes), markdown/code rendering (react-markdown+gfm), stop button (`6d23cb9`)
+- [x] Honest loading/error/empty states; composer preserves drafts on failure; load/action error banners with retry
+- [x] Single SSE connection with resync-on-reconnect; approval/run events handled; working + needs-approval indicators in agent list
+- [x] Inspector as overlay below lg (reachable at all widths); aria-labels, focus-visible styles, labelled controls
+- [x] Create-agent with prompt/workspace/model; connectors surface REMOVED (backend was inert flags)
+- [x] Settings surface (runtime URL/version, data/workspace dirs, kill switch, re-probe)
+- [x] Desktop: unified data dir with web app (no split-brain), Tauri CSP set (`97ded83`)
+- [ ] OS notifications / tray badge (follow-up; tray Show/Quit + clean shutdown work)
 
 ## Phase 6 — Verification
 - [ ] Hermetic backend tests (fake OpenCode server): turns, approvals, scheduler, migration, recovery, security
