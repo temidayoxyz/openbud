@@ -27,10 +27,10 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [ ] Live verification against installed OpenCode v2.5.1 (Phase 6 acceptance tests)
 
 ## Phase 3 — Memory v2
-- [ ] Per-agent scoped memory (+ shared user scope)
-- [ ] Ranked/capped context injection for chat AND routines (goals + recent activity included)
-- [ ] Model-backed dreaming/consolidation (dedupe, conflict surfacing, bounded growth)
-- [ ] Goal progress update path (agent-proposed, recorded)
+- [x] Per-agent scoped memory (+ shared user scope) (`b6cbcc2`)
+- [x] Ranked/capped context injection for chat AND routines via shared `compose_prompt` (memory + active goals) (`b6cbcc2`)
+- [x] Model-backed dreaming/consolidation (dedupe, `> CONFLICT:` surfacing, bounded learnings, auto after 6 new user turns) (`b6cbcc2`)
+- [x] Goal context wired into prompts (progress display); goal *progress updates* land with scheduler v2 goal monitoring (Phase 4)
 
 ## Phase 4 — Autonomy
 - [ ] Real schedules (interval + daily-at-time with timezone), honest labels computed from schedule
