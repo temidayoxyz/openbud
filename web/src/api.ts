@@ -2,11 +2,12 @@ import type {
   Agent,
   ApprovalRequest,
   AuditLog,
-  Connector,
   Goal,
   MemoryFile,
   Message,
   Routine,
+  Run,
+  RunEvent,
   RuntimeStatus,
   TaskItem,
 } from "./types";
@@ -44,6 +45,27 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+export interface CreateAgentData {
+  name: string;
+  role: string;
+  avatarEmoji?: string;
+  avatarColor?: string;
+  systemPrompt?: string;
+  workspacePath?: string;
+  model?: string;
+}
+
+export interface CreateRoutineData {
+  agentId: string;
+  title: string;
+  scheduleLabel: string;
+  intervalSeconds: number;
+  prompt: string;
+  scheduleKind?: string;
+  scheduleTime?: string;
+  timezone?: string;
+}
+
 export const api = {
   health: () => req<RuntimeStatus>("/health"),
   refreshRuntime: () => req<RuntimeStatus>("/runtime/refresh", { method: "POST" }),
@@ -52,10 +74,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ paused }),
     }),
-  triggerDream: () => req<MemoryFile>("/dream", { method: "POST" }),
+  triggerDream: (agentId?: string) =>
+    req<MemoryFile>("/dream", {
+      method: "POST",
+      body: JSON.stringify(agentId ? { agentId } : {}),
+    }),
 
   listAgents: () => req<Agent[]>("/agents"),
-  createAgent: (data: { name: string; role: string; avatarEmoji?: string; avatarColor?: string }) =>
+  createAgent: (data: CreateAgentData) =>
     req<Agent>("/agents", { method: "POST", body: JSON.stringify(data) }),
   markAgentRead: (id: string) => req<Agent | null>(`/agents/${id}/read`, { method: "POST" }),
 
@@ -68,24 +94,25 @@ export const api = {
 
   listGoals: (agentId?: string) =>
     req<Goal[]>(agentId ? `/goals?agent_id=${encodeURIComponent(agentId)}` : "/goals"),
-  createGoal: (data: { agentId: string; title: string; targetMetric: string }) =>
+  createGoal: (data: { agentId: string; title: string; target_metric?: string; targetMetric: string }) =>
     req<Goal>("/goals", { method: "POST", body: JSON.stringify(data) }),
+  updateGoalProgress: (id: string, progress: number, status?: string) =>
+    req<Goal | null>(`/goals/${id}/progress`, {
+      method: "POST",
+      body: JSON.stringify({ progress, status }),
+    }),
 
   listRoutines: (agentId?: string) =>
     req<Routine[]>(agentId ? `/routines?agent_id=${encodeURIComponent(agentId)}` : "/routines"),
-  createRoutine: (data: {
-    agentId: string;
-    title: string;
-    scheduleLabel: string;
-    intervalSeconds: number;
-    prompt: string;
-  }) => req<Routine>("/routines", { method: "POST", body: JSON.stringify(data) }),
+  createRoutine: (data: CreateRoutineData) =>
+    req<Routine>("/routines", { method: "POST", body: JSON.stringify(data) }),
   toggleRoutine: (id: string, enabled: boolean) =>
     req<Routine | null>(`/routines/${id}/toggle`, {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
   runRoutineNow: (id: string) => req<Routine>(`/routines/${id}/run`, { method: "POST" }),
+  fireTrigger: (id: string) => req<Routine>(`/triggers/${id}/fire`, { method: "POST" }),
 
   listTasks: () => req<TaskItem[]>("/tasks"),
   updateTaskBucket: (id: string, bucket: string) =>
@@ -101,18 +128,24 @@ export const api = {
       body: JSON.stringify({ approved }),
     }),
 
-  listConnectors: () => req<Connector[]>("/connectors"),
-  toggleConnector: (id: string, enabled: boolean) =>
-    req<Connector | null>(`/connectors/${id}/toggle`, {
-      method: "POST",
-      body: JSON.stringify({ enabled }),
-    }),
+  listRuns: (agentId?: string, limit = 50) =>
+    req<Run[]>(
+      `/runs?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ""}`
+    ),
+  listRunEvents: (runId: string) => req<RunEvent[]>(`/runs/${runId}/events`),
+  cancelRun: (runId: string) => req<Run | null>(`/runs/${runId}/cancel`, { method: "POST" }),
 
-  listMemory: () => req<MemoryFile[]>("/memory"),
-  writeMemory: (name: string, content: string) =>
+  listMemory: (agentId?: string) =>
+    req<MemoryFile[]>(agentId ? `/memory?agent_id=${encodeURIComponent(agentId)}` : "/memory"),
+  writeMemory: (
+    name: string,
+    content: string,
+    scope: "user" | "agent" = "user",
+    agentId?: string
+  ) =>
     req<MemoryFile>(`/memory/${encodeURIComponent(name)}`, {
       method: "PUT",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, scope, agentId }),
     }),
 
   listAudit: () => req<AuditLog[]>("/audit"),

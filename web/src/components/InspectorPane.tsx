@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Clock, Pause, Play, Plus, Target, Terminal } from "lucide-react";
+import { Clock, Pause, Play, Plus, Terminal, X, Zap } from "lucide-react";
+import type { CreateRoutineData } from "../api";
 import type { Agent, Goal, Routine, RuntimeStatus } from "../types";
 
 interface Props {
@@ -9,14 +10,28 @@ interface Props {
   runtime: RuntimeStatus | null;
   onToggleRoutine: (id: string, enabled: boolean) => Promise<void>;
   onRunRoutineNow: (id: string) => Promise<void>;
-  onCreateRoutine: (data: {
-    agentId: string;
-    title: string;
-    scheduleLabel: string;
-    intervalSeconds: number;
-    prompt: string;
-  }) => Promise<void>;
+  onFireTrigger: (id: string) => Promise<void>;
+  onCreateRoutine: (data: CreateRoutineData) => Promise<void>;
   onCreateGoal: (data: { agentId: string; title: string; targetMetric: string }) => Promise<void>;
+  onUpdateGoalProgress: (goalId: string, progress: number) => Promise<void>;
+  onClose: () => void;
+}
+
+const COMMON_TIMEZONES = [
+  "UTC",
+  "Europe/London",
+  "Europe/Berlin",
+  "America/New_York",
+  "America/Chicago",
+  "America/Los_Angeles",
+  "Asia/Tokyo",
+  "Africa/Lagos",
+  "Australia/Sydney",
+];
+
+function formatWhen(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
 export function InspectorPane({
@@ -26,8 +41,11 @@ export function InspectorPane({
   runtime,
   onToggleRoutine,
   onRunRoutineNow,
+  onFireTrigger,
   onCreateRoutine,
   onCreateGoal,
+  onUpdateGoalProgress,
+  onClose,
 }: Props) {
   const [addingGoal, setAddingGoal] = useState(false);
   const [goalTitle, setGoalTitle] = useState("");
@@ -35,8 +53,10 @@ export function InspectorPane({
 
   const [addingRoutine, setAddingRoutine] = useState(false);
   const [routineTitle, setRoutineTitle] = useState("");
-  const [routineSchedule, setRoutineSchedule] = useState("Every 1 hour");
+  const [routineKind, setRoutineKind] = useState<"interval" | "daily">("interval");
   const [routineInterval, setRoutineInterval] = useState(3600);
+  const [routineTime, setRoutineTime] = useState("08:00");
+  const [routineTz, setRoutineTz] = useState("UTC");
   const [routinePrompt, setRoutinePrompt] = useState("");
 
   const submitGoal = async (e: React.FormEvent) => {
@@ -55,21 +75,41 @@ export function InspectorPane({
   const submitRoutine = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!routineTitle.trim() || !routinePrompt.trim()) return;
+    const label =
+      routineKind === "daily"
+        ? `Daily at ${routineTime} (${routineTz || "UTC"})`
+        : routineInterval % 3600 === 0
+          ? `Every ${routineInterval / 3600} hour${routineInterval === 3600 ? "" : "s"}`
+          : `Every ${routineInterval} seconds`;
     await onCreateRoutine({
       agentId: agent.id,
       title: routineTitle.trim(),
-      scheduleLabel: routineSchedule.trim() || "Custom",
-      intervalSeconds: routineInterval,
+      scheduleLabel: label,
+      intervalSeconds: Math.max(60, routineInterval),
       prompt: routinePrompt.trim(),
+      scheduleKind: routineKind,
+      scheduleTime: routineKind === "daily" ? routineTime : undefined,
+      timezone: routineKind === "daily" ? routineTz || "UTC" : undefined,
     });
     setRoutineTitle("");
     setRoutinePrompt("");
     setAddingRoutine(false);
   };
 
+  const commitProgress = (goalId: string, value: number) => {
+    void onUpdateGoalProgress(goalId, value);
+  };
+
   return (
-    <aside className="hidden lg:flex w-80 shrink-0 flex-col border-l border-black/[0.06] bg-[#FAF9F7] overflow-y-auto p-4 gap-5">
-      {/* Agent's Screen / Runtime Preview (GrokBot style) */}
+    <aside className="fixed inset-y-0 right-0 z-40 flex w-80 shrink-0 flex-col gap-5 overflow-y-auto border-l border-black/[0.06] bg-[#FAF9F7] p-4 lg:static lg:z-auto">
+      <button
+        onClick={onClose}
+        className="self-end rounded-md p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 lg:hidden"
+        aria-label="Close inspector"
+      >
+        <X className="h-4 w-4" />
+      </button>
+      {/* Agent's Screen / Runtime Preview */}
       <div className="rounded-2xl border border-black/[0.07] bg-white p-3.5 shadow-xs">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
@@ -77,34 +117,39 @@ export function InspectorPane({
           </span>
           <span
             className={`h-2 w-2 rounded-full ${
-              runtime?.opencodeConnected ? "bg-emerald-500" : "bg-amber-400"
+              runtime?.opencodeConnected ? "bg-emerald-500" : "bg-rose-400"
             }`}
+            aria-label={runtime?.opencodeConnected ? "OpenCode connected" : "OpenCode unreachable"}
           />
         </div>
-        <div className="mt-2.5 rounded-xl bg-[#FAF9F7] p-3 font-mono text-[11px] text-neutral-600 space-y-1 border border-black/[0.04]">
-          <div className="flex items-center gap-1.5 text-neutral-800 font-medium">
+        <div className="mt-2.5 space-y-1 rounded-xl border border-black/[0.04] bg-[#FAF9F7] p-3 font-mono text-[11px] text-neutral-600">
+          <div className="flex items-center gap-1.5 font-medium text-neutral-800">
             <Terminal className="h-3.5 w-3.5 text-[#7C5CFF]" />
             <span>{runtime?.opencodeUrl ?? "http://127.0.0.1:4096"}</span>
+          </div>
+          <div className="truncate text-neutral-500">
+            version: {runtime?.opencodeVersion ?? "unknown"}
           </div>
           <div className="truncate text-neutral-500">
             session: {agent.opencodeSessionId ?? "lazy-init on next turn"}
           </div>
           <div className="truncate text-neutral-500">
-            workspace: {runtime?.workspaceDir ?? "."}
+            workspace: {agent.workspacePath}
           </div>
+          {agent.model && <div className="truncate text-neutral-500">model: {agent.model}</div>}
         </div>
       </div>
 
       {/* Goals */}
-      <div>
+      <section aria-label="Goals">
         <div className="mb-2 flex items-center justify-between px-1">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-700">
-            <Target className="h-3.5 w-3.5 text-[#7C5CFF]" />
-            <span>Goals</span>
-          </div>
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+            Goals
+          </h3>
           <button
             onClick={() => setAddingGoal(!addingGoal)}
-            className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-800"
+            className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-900"
+            aria-label="Add goal"
             title="Add goal"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -112,73 +157,92 @@ export function InspectorPane({
         </div>
 
         {addingGoal && (
-          <form onSubmit={submitGoal} className="mb-2.5 rounded-xl border border-black/[0.08] bg-white p-3 space-y-2">
+          <form
+            onSubmit={(e) => void submitGoal(e)}
+            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-white p-2.5"
+          >
             <input
               value={goalTitle}
               onChange={(e) => setGoalTitle(e.target.value)}
-              placeholder="Goal title..."
-              className="w-full rounded-lg border border-black/10 px-2.5 py-1.5 text-xs focus:outline-none focus:border-black/30"
+              placeholder="Goal title"
+              aria-label="Goal title"
+              className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             />
             <input
               value={goalMetric}
               onChange={(e) => setGoalMetric(e.target.value)}
-              placeholder="Target outcome (e.g. 0 failing tests)"
-              className="w-full rounded-lg border border-black/10 px-2.5 py-1.5 text-xs focus:outline-none focus:border-black/30"
+              placeholder="Target metric (optional)"
+              aria-label="Goal target metric"
+              className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             />
-            <div className="flex justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setAddingGoal(false)}
-                className="rounded-lg px-2.5 py-1 text-xs text-neutral-500 hover:bg-neutral-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-[#171717] px-2.5 py-1 text-xs font-medium text-white"
-              >
-                Save
-              </button>
-            </div>
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-[#171717] px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+            >
+              Add goal
+            </button>
           </form>
         )}
 
         <div className="space-y-2">
-          {goals.length === 0 ? (
-            <p className="px-1 text-xs text-neutral-400">No active goals yet.</p>
-          ) : (
-            goals.map((g) => (
-              <div
-                key={g.id}
-                className="rounded-xl border border-black/[0.06] bg-white p-3"
-              >
-                <p className="text-xs font-medium text-neutral-800">{g.title}</p>
-                <div className="mt-1.5 flex items-center justify-between text-[11px] text-neutral-500">
-                  <span>{g.targetMetric}</span>
-                  <span>{g.progress}%</span>
-                </div>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-neutral-100">
-                  <div
-                    className="h-full rounded-full bg-[#7C5CFF]"
-                    style={{ width: `${Math.min(100, Math.max(0, g.progress))}%` }}
-                  />
-                </div>
-              </div>
-            ))
+          {goals.length === 0 && (
+            <p className="px-1 text-xs text-neutral-400">No goals yet for this companion.</p>
           )}
+          {goals.map((g) => (
+            <div
+              key={g.id}
+              className="rounded-xl border border-black/[0.06] bg-white px-3 py-2.5 shadow-2xs"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-xs font-medium text-neutral-800">{g.title}</p>
+                <span className="shrink-0 text-[11px] font-medium text-neutral-500">
+                  {g.progress}%
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-neutral-400">{g.targetMetric}</p>
+              <div
+                className="mt-2 h-1.5 overflow-hidden rounded-full bg-black/[0.06]"
+                role="progressbar"
+                aria-valuenow={g.progress}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={`${g.title} progress`}
+              >
+                <div
+                  className="h-full rounded-full bg-[#7C5CFF] transition-all"
+                  style={{ width: `${Math.min(100, Math.max(0, g.progress))}%` }}
+                />
+              </div>
+              <label className="mt-2 flex items-center gap-2 text-[10px] text-neutral-400">
+                Adjust
+                <input
+                  key={g.progress}
+                  type="range"
+                  min={0}
+                  max={100}
+                  defaultValue={g.progress}
+                  className="w-full accent-[#7C5CFF]"
+                  aria-label={`Set progress for ${g.title}`}
+                  onMouseUp={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
+                  onTouchEnd={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
+                  onBlur={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
+                />
+              </label>
+            </div>
+          ))}
         </div>
-      </div>
+      </section>
 
-      {/* Routines (GrokBot style) */}
-      <div>
+      {/* Routines */}
+      <section aria-label="Routines">
         <div className="mb-2 flex items-center justify-between px-1">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-700">
-            <Clock className="h-3.5 w-3.5 text-emerald-600" />
-            <span>Routines</span>
-          </div>
+          <h3 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+            Routines
+          </h3>
           <button
             onClick={() => setAddingRoutine(!addingRoutine)}
-            className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-800"
+            className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-900"
+            aria-label="Add routine"
             title="Add routine"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -186,96 +250,152 @@ export function InspectorPane({
         </div>
 
         {addingRoutine && (
-          <form onSubmit={submitRoutine} className="mb-2.5 rounded-xl border border-black/[0.08] bg-white p-3 space-y-2">
+          <form
+            onSubmit={(e) => void submitRoutine(e)}
+            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-white p-2.5"
+          >
             <input
               value={routineTitle}
               onChange={(e) => setRoutineTitle(e.target.value)}
-              placeholder="Routine title..."
-              className="w-full rounded-lg border border-black/10 px-2.5 py-1.5 text-xs focus:outline-none"
+              placeholder="Routine title"
+              aria-label="Routine title"
+              className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             />
-            <div className="flex gap-1.5">
-              <input
-                value={routineSchedule}
-                onChange={(e) => setRoutineSchedule(e.target.value)}
-                placeholder="Label (e.g. Every hour)"
-                className="flex-1 rounded-lg border border-black/10 px-2.5 py-1.5 text-xs focus:outline-none"
-              />
-              <input
-                type="number"
-                min={60}
-                value={routineInterval}
-                onChange={(e) => setRoutineInterval(Number(e.target.value))}
-                className="w-20 rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:outline-none"
-                title="Interval in seconds"
-              />
-            </div>
+            <select
+              value={routineKind}
+              onChange={(e) => setRoutineKind(e.target.value as "interval" | "daily")}
+              aria-label="Schedule type"
+              className="w-full rounded-lg border border-black/10 bg-white px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
+            >
+              <option value="interval">Repeat every interval</option>
+              <option value="daily">Daily at a time</option>
+            </select>
+            {routineKind === "interval" ? (
+              <label className="flex items-center gap-2 text-[11px] text-neutral-500">
+                Every
+                <input
+                  type="number"
+                  min={60}
+                  step={60}
+                  value={routineInterval}
+                  onChange={(e) => setRoutineInterval(Number(e.target.value))}
+                  aria-label="Interval in seconds"
+                  className="w-24 rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
+                />
+                seconds
+              </label>
+            ) : (
+              <div className="flex items-center gap-2">
+                <input
+                  type="time"
+                  value={routineTime}
+                  onChange={(e) => setRoutineTime(e.target.value)}
+                  aria-label="Daily run time"
+                  className="rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
+                />
+                <input
+                  value={routineTz}
+                  onChange={(e) => setRoutineTz(e.target.value)}
+                  list="tz-list"
+                  placeholder="Timezone (IANA)"
+                  aria-label="Timezone"
+                  className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
+                />
+                <datalist id="tz-list">
+                  {COMMON_TIMEZONES.map((tz) => (
+                    <option key={tz} value={tz} />
+                  ))}
+                </datalist>
+              </div>
+            )}
             <textarea
-              rows={2}
               value={routinePrompt}
               onChange={(e) => setRoutinePrompt(e.target.value)}
-              placeholder="What should the agent do when it wakes up?"
-              className="w-full rounded-lg border border-black/10 px-2.5 py-1.5 text-xs focus:outline-none"
+              placeholder="What should the companion do on each run?"
+              aria-label="Routine prompt"
+              rows={3}
+              className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             />
-            <div className="flex justify-end gap-1.5">
-              <button
-                type="button"
-                onClick={() => setAddingRoutine(false)}
-                className="rounded-lg px-2.5 py-1 text-xs text-neutral-500 hover:bg-neutral-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-lg bg-[#171717] px-2.5 py-1 text-xs font-medium text-white"
-              >
-                Save
-              </button>
-            </div>
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-[#171717] px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+            >
+              Add routine
+            </button>
           </form>
         )}
 
         <div className="space-y-2">
-          {routines.length === 0 ? (
-            <p className="px-1 text-xs text-neutral-400">No routines scheduled.</p>
-          ) : (
-            routines.map((r) => (
-              <div
-                key={r.id}
-                className="rounded-xl border border-black/[0.06] bg-white p-3"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-medium text-neutral-800">{r.title}</p>
-                    <p className="mt-0.5 text-[11px] text-neutral-500">
-                      {r.enabled ? r.scheduleLabel : "Paused"}
+          {routines.length === 0 && (
+            <p className="px-1 text-xs text-neutral-400">
+              No routines yet. Scheduled work runs even when this window is closed (as long as
+              the app process is alive).
+            </p>
+          )}
+          {routines.map((r) => (
+            <div
+              key={r.id}
+              className={`rounded-xl border border-black/[0.06] bg-white px-3 py-2.5 shadow-2xs ${
+                r.enabled ? "" : "opacity-60"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-medium text-neutral-800">{r.title}</p>
+                  <p className="mt-0.5 flex items-center gap-1 text-[11px] text-neutral-400">
+                    <Clock className="h-3 w-3" />
+                    {r.scheduleLabel} · next {formatWhen(r.nextRunAt)}
+                  </p>
+                  {r.attempts > 0 && (
+                    <p className="mt-0.5 text-[11px] font-medium text-amber-700">
+                      retry {r.attempts}/3
                     </p>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => void onRunRoutineNow(r.id)}
-                      className="rounded-md p-1 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900"
-                      title="Run routine now"
+                  )}
+                  {r.lastError && (
+                    <p
+                      className="mt-0.5 truncate text-[11px] text-rose-600"
+                      title={r.lastError}
                     >
-                      <Play className="h-3 w-3" />
-                    </button>
-                    <button
-                      onClick={() => void onToggleRoutine(r.id, !r.enabled)}
-                      className={`rounded-md p-1 ${
-                        r.enabled
-                          ? "text-emerald-600 hover:bg-emerald-50"
-                          : "text-neutral-400 hover:bg-neutral-100"
-                      }`}
-                      title={r.enabled ? "Pause routine" : "Resume routine"}
-                    >
-                      <Pause className="h-3 w-3" />
-                    </button>
-                  </div>
+                      Last error: {r.lastError}
+                    </p>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    onClick={() => void onRunRoutineNow(r.id)}
+                    className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-900"
+                    title="Run now (advances schedule on completion)"
+                    aria-label={`Run routine ${r.title} now`}
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    onClick={() => void onFireTrigger(r.id)}
+                    className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-900"
+                    title="Fire immediately as a trigger (schedule unchanged)"
+                    aria-label={`Fire trigger for routine ${r.title}`}
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    onClick={() => void onToggleRoutine(r.id, !r.enabled)}
+                    className={`rounded-md p-1 ${
+                      r.enabled
+                        ? "text-emerald-600 hover:bg-emerald-50"
+                        : "text-neutral-400 hover:bg-neutral-100"
+                    }`}
+                    title={r.enabled ? "Pause routine" : "Resume routine"}
+                    aria-label={`${r.enabled ? "Pause" : "Resume"} routine ${r.title}`}
+                    aria-pressed={r.enabled}
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               </div>
-            ))
-          )}
+            </div>
+          ))}
         </div>
-      </div>
+      </section>
     </aside>
   );
 }

@@ -6,6 +6,7 @@ export interface Agent {
   avatarColor: string;
   systemPrompt: string;
   workspacePath: string;
+  model: string | null;
   opencodeSessionId: string | null;
   status: "idle" | "working" | "needs_input" | "paused" | string;
   unreadCount: number;
@@ -19,7 +20,7 @@ export interface Message {
   agentId: string;
   role: "user" | "assistant" | "system" | string;
   content: string;
-  cardType?: "approval" | "digest" | "artifact" | "routine" | string | null;
+  cardType?: "approval" | "digest" | "artifact" | "routine" | "error" | "cancelled" | string | null;
   cardPayload?: Record<string, unknown> | null;
   createdAt: string;
 }
@@ -45,6 +46,11 @@ export interface Routine {
   lastRunAt: string | null;
   nextRunAt: string;
   createdAt: string;
+  scheduleKind: string;
+  scheduleTime: string | null;
+  timezone: string | null;
+  attempts: number;
+  lastError: string | null;
 }
 
 export interface TaskItem {
@@ -64,18 +70,9 @@ export interface ApprovalRequest {
   description: string;
   actionKind: string;
   payload: Record<string, unknown>;
-  status: "pending" | "approved" | "denied" | string;
+  status: "pending" | "approved" | "denied" | "expired" | string;
   createdAt: string;
   resolvedAt: string | null;
-}
-
-export interface Connector {
-  id: string;
-  name: string;
-  category: string;
-  description: string;
-  connected: boolean;
-  scope: string;
 }
 
 export interface AuditLog {
@@ -91,6 +88,8 @@ export interface MemoryFile {
   name: string;
   content: string;
   updatedAt: string;
+  scope: string;
+  agentId: string | null;
 }
 
 export interface RuntimeStatus {
@@ -100,4 +99,39 @@ export interface RuntimeStatus {
   lastError: string | null;
   killSwitchPaused: boolean;
   workspaceDir: string;
+  dataDir: string;
+}
+
+export type RunStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "succeeded"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
+
+export interface Run {
+  id: string;
+  agentId: string;
+  kind: string;
+  status: RunStatus | string;
+  title: string;
+  routineId: string | null;
+  opencodeSessionId: string | null;
+  promptPreview: string;
+  resultPreview: string;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface RunEvent {
+  id: string;
+  runId: string;
+  seq: number;
+  kind: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
 }
