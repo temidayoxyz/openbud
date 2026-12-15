@@ -9,6 +9,10 @@ while OpenCode is the execution engine that actually runs models and tools. Ever
 work (a chat turn, a scheduled routine, a triggered job) is a **durable run**: persisted,
 streamed live, interruptible by approvals, and recovered honestly after restarts.
 
+[![CI](https://github.com/temidayoxyz/openbud/actions/workflows/ci.yml/badge.svg)](https://github.com/temidayoxyz/openbud/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/temidayoxyz/openbud)](https://github.com/temidayoxyz/openbud/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 ## Architecture
 
 ```
@@ -59,6 +63,20 @@ openbud (Cargo workspace)
   turns finish (the switch gates new autonomous starts, it does not force-kill runs).
 - OpenCode servers spawned by OpenBud each get their own random password; file/memory
   writes are allowlisted; Tauri ships a restrictive CSP.
+
+## Install
+
+Desktop installers for Windows, Linux, and macOS are attached to each
+[GitHub Release](https://github.com/temidayoxyz/openbud/releases):
+
+- **Windows**: `OpenBud_*_x64-setup.exe` (NSIS) or `.msi`
+- **macOS**: `OpenBud_*.dmg` (unsigned — right-click → Open on first launch)
+- **Linux**: `OpenBud_*.AppImage` or `.deb`
+
+You also need the [OpenCode CLI](https://opencode.ai) installed and authenticated
+(`opencode --version` should work). OpenBud spawns and supervises its own
+`opencode serve` per workspace — you never run it manually. Prefer building from
+source? See Quick start below.
 
 ## Quick start
 
@@ -137,6 +155,6 @@ with the real installed OpenCode (see `IMPLEMENTATION_CHECKLIST.md`).
   permission configuration; OpenBud's pause/resume path is proven hermetically and
   engages whenever the server asks.
 - No filesystem-watch triggers yet (webhook triggers + schedules cover event starts).
-- No OS notifications yet; attention surfaces in-app (badges, Runs tab, Setup).
+- No OS notifications yet; attention surfaces in-app (badges, Runs tab, Settings).
 - Background autonomy requires the app process to be alive (tray mode on desktop).
   Nothing runs while the computer is off; overdue routines fire once on next launch.

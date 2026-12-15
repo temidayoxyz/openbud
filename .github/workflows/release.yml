@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-latest
+            platform: ubuntu-latest
+          - label: windows-latest
+            platform: windows-latest
+          - label: macos-latest
+            platform: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        run: npm install -g pnpm
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux dependencies
+        if: matrix.label == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Build desktop app and attach to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "OpenBud ${{ github.ref_name }}"
+          releaseBody: |
+            OpenBud ${{ github.ref_name }} — first stable release of the local-first persistent AI companion.
+
+            ## Install
+            - Windows: OpenBud_*_x64-setup.exe (NSIS) or .msi
+            - macOS: OpenBud_*.dmg (unsigned: right-click the app and choose Open on first launch)
+            - Linux: OpenBud_*.AppImage or .deb
+
+            Requirement: the OpenCode CLI installed and authenticated (opencode --version). OpenBud spawns and supervises its own opencode serve per workspace.
+
+            ## Highlights
+            - Durable, inspectable runs for every chat turn and routine execution
+            - Streaming execution with visible progress; failures recorded truthfully, never faked
+            - Real approval interrupts (pause, decide, resume) and ranked scoped memory with model-backed dreaming
+            - Dependable scheduling (interval + daily in any timezone, backoff retries) and webhook triggers
+            - Hardened local API (per-launch token, same-origin guard, fail-closed kill switch)
+
+            Full changelog: CHANGELOG.md
+          releaseDraft: false
+          prerelease: false
