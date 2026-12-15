@@ -10,6 +10,8 @@ pub struct Agent {
     pub avatar_color: String,
     pub system_prompt: String,
     pub workspace_path: String,
+    /// Optional pinned model as "providerID/model-id" (provider defaults to "opencode").
+    pub model: Option<String>,
     pub opencode_session_id: Option<String>,
     pub status: String, // "idle" | "working" | "needs_input" | "paused"
     pub unread_count: i64,
@@ -27,6 +29,7 @@ pub struct CreateAgentRequest {
     pub avatar_color: Option<String>,
     pub system_prompt: Option<String>,
     pub workspace_path: Option<String>,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +163,40 @@ pub struct RuntimeStatus {
     pub workspace_dir: String,
 }
 
+/// One durable unit of agent work (a chat turn, a routine execution, or an
+/// event-triggered execution). Runs are the source of truth for execution
+/// lifecycle; chat messages are their user-visible surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    pub id: String,
+    pub agent_id: String,
+    pub kind: String,   // "chat" | "routine" | "trigger"
+    pub status: String, // queued|running|waiting_approval|succeeded|failed|interrupted|cancelled
+    pub title: String,
+    pub routine_id: Option<String>,
+    pub opencode_session_id: Option<String>,
+    pub prompt_preview: String,
+    pub result_preview: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+/// One recorded step/event within a run (text delta, reasoning, tool call,
+/// permission request, status change), appended in seq order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub id: String,
+    pub run_id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "camelCase")]
 pub enum ServerEvent {
@@ -170,4 +207,6 @@ pub enum ServerEvent {
     RoutineUpdated(Routine),
     RuntimeStatusChanged(RuntimeStatus),
     AuditLogged(AuditLog),
+    RunUpdated(Run),
+    RunEventCreated(RunEvent),
 }

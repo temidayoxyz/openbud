@@ -130,6 +130,7 @@ impl Database {
             );
             ",
         )?;
+        migrate_v2(&conn)?;
         Ok(())
     }
 
@@ -436,7 +437,7 @@ impl Database {
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at
+            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at, model
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -454,6 +455,7 @@ impl Database {
                 last_message_preview: r.get(10)?,
                 last_active_at: r.get(11)?,
                 created_at: r.get(12)?,
+                model: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -462,7 +464,7 @@ impl Database {
     pub fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at
+            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at, model
              FROM agents WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map([id], |r| {
@@ -480,6 +482,7 @@ impl Database {
                 last_message_preview: r.get(10)?,
                 last_active_at: r.get(11)?,
                 created_at: r.get(12)?,
+                model: r.get(13)?,
             })
         })?;
         Ok(rows.next().transpose()?)
@@ -498,6 +501,7 @@ impl Database {
                 format!("You are a persistent OpenBud companion. Role: {}", req.role)
             }),
             workspace_path: req.workspace_path.unwrap_or_else(|| ".".to_string()),
+            model: req.model,
             opencode_session_id: None,
             status: "idle".to_string(),
             unread_count: 0,
@@ -507,8 +511,8 @@ impl Database {
         };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO agents (id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO agents (id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 agent.id,
                 agent.name,
@@ -523,6 +527,7 @@ impl Database {
                 agent.last_message_preview,
                 agent.last_active_at,
                 agent.created_at
+                ,agent.model
             ],
         )?;
         Ok(agent)
@@ -1064,5 +1069,353 @@ impl Database {
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ----- Durable runs (schema v2) -----
+
+    pub fn create_run(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        title: &str,
+        routine_id: Option<&str>,
+        prompt_preview: &str,
+    ) -> Result<Run> {
+        let now = Utc::now().to_rfc3339();
+        let run = Run {
+            id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            kind: kind.to_string(),
+            status: "queued".to_string(),
+            title: title.to_string(),
+            routine_id: routine_id.map(|s| s.to_string()),
+            opencode_session_id: None,
+            prompt_preview: prompt_preview.to_string(),
+            result_preview: String::new(),
+            error: None,
+            created_at: now.clone(),
+            started_at: None,
+            finished_at: None,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO runs (id, agent_id, kind, status, title, routine_id, opencode_session_id, prompt_preview, result_preview, error, created_at, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                run.id,
+                run.agent_id,
+                run.kind,
+                run.status,
+                run.title,
+                run.routine_id,
+                run.opencode_session_id,
+                run.prompt_preview,
+                run.result_preview,
+                run.error,
+                run.created_at,
+                run.started_at,
+                run.finished_at
+            ],
+        )?;
+        Ok(run)
+    }
+
+    pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"))?;
+        let mut rows = stmt.query_map([id], run_from_row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn list_runs(&self, agent_id: Option<&str>, limit: i64) -> Result<Vec<Run>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if agent_id.is_some() {
+            format!("SELECT {RUN_COLUMNS} FROM runs WHERE agent_id = ?1 ORDER BY created_at DESC LIMIT ?2")
+        } else {
+            format!("SELECT {RUN_COLUMNS} FROM runs ORDER BY created_at DESC LIMIT ?1")
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = if let Some(a) = agent_id {
+            stmt.query_map(params![a, limit], run_from_row)?
+        } else {
+            stmt.query_map([limit], run_from_row)?
+        };
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_run_status(
+        &self,
+        id: &str,
+        status: &str,
+        session_id: Option<&str>,
+        error: Option<&str>,
+        result_preview: Option<&str>,
+    ) -> Result<Option<Run>> {
+        let now = Utc::now().to_rfc3339();
+        let terminal = matches!(status, "succeeded" | "failed" | "interrupted" | "cancelled");
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE runs SET
+                    status = ?2,
+                    opencode_session_id = COALESCE(?3, opencode_session_id),
+                    error = COALESCE(?4, error),
+                    result_preview = COALESCE(?5, result_preview),
+                    started_at = COALESCE(started_at, CASE WHEN ?2 = 'running' THEN ?6 END),
+                    finished_at = CASE WHEN ?7 THEN ?6 ELSE finished_at END
+                 WHERE id = ?1",
+                params![id, status, session_id, error, result_preview, now, terminal],
+            )?;
+        }
+        self.get_run(id)
+    }
+
+    pub fn append_run_event(
+        &self,
+        run_id: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<RunEvent> {
+        let conn = self.conn.lock().unwrap();
+        let seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )?;
+        let event = RunEvent {
+            id: Uuid::new_v4().to_string(),
+            run_id: run_id.to_string(),
+            seq,
+            kind: kind.to_string(),
+            payload: payload.clone(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        conn.execute(
+            "INSERT INTO run_events (id, run_id, seq, kind, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event.id,
+                event.run_id,
+                event.seq,
+                event.kind,
+                serde_json::to_string(payload)?,
+                event.created_at
+            ],
+        )?;
+        Ok(event)
+    }
+
+    pub fn list_run_events(&self, run_id: &str) -> Result<Vec<RunEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, seq, kind, payload, created_at FROM run_events WHERE run_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([run_id], |r| {
+            let payload_str: String = r.get(4)?;
+            Ok(RunEvent {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                seq: r.get(2)?,
+                kind: r.get(3)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                created_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Boot reconciliation: any run left queued/running/waiting by a previous
+    /// process was interrupted; mark it so history is truthful. Returns the
+    /// interrupted runs so the engine can audit them.
+    pub fn interrupt_stale_runs(&self) -> Result<Vec<Run>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE status IN ('queued', 'running', 'waiting_approval') ORDER BY created_at ASC"
+        ))?;
+        let stale: Vec<Run> = stmt
+            .query_map([], run_from_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !stale.is_empty() {
+            conn.execute(
+                "UPDATE runs SET status = 'interrupted', finished_at = ?1,
+                    error = COALESCE(error, 'Interrupted by application restart')
+                 WHERE status IN ('queued', 'running', 'waiting_approval')",
+                params![now],
+            )?;
+        }
+        Ok(stale)
+    }
+
+    pub fn reset_stale_agent_statuses(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE agents SET status = 'idle' WHERE status IN ('working', 'needs_input')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_approvals_before(&self, before: &str) -> Result<Vec<ApprovalRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, description, action_kind, payload, status, created_at, resolved_at
+             FROM approvals WHERE status = 'pending' AND created_at <= ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([before], |r| {
+            let payload_str: String = r.get(5)?;
+            Ok(ApprovalRequest {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                action_kind: r.get(4)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                status: r.get(6)?,
+                created_at: r.get(7)?,
+                resolved_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+}
+
+const RUN_COLUMNS: &str = "id, agent_id, kind, status, title, routine_id, opencode_session_id, prompt_preview, result_preview, error, created_at, started_at, finished_at";
+
+fn run_from_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        kind: r.get(2)?,
+        status: r.get(3)?,
+        title: r.get(4)?,
+        routine_id: r.get(5)?,
+        opencode_session_id: r.get(6)?,
+        prompt_preview: r.get(7)?,
+        result_preview: r.get(8)?,
+        error: r.get(9)?,
+        created_at: r.get(10)?,
+        started_at: r.get(11)?,
+        finished_at: r.get(12)?,
+    })
+}
+
+/// Schema v2: durable runs + run events, indexes, and additive columns.
+/// Idempotent and data-preserving: safe to run against v1 databases and
+/// fresh ones alike. Stamped via PRAGMA user_version = 2.
+fn migrate_v2(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS runs (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            title TEXT NOT NULL,
+            routine_id TEXT,
+            opencode_session_id TEXT,
+            prompt_preview TEXT NOT NULL DEFAULT '',
+            result_preview TEXT NOT NULL DEFAULT '',
+            error TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS run_events (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_agent_time ON messages(agent_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_runs_agent_status ON runs(agent_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq);
+        CREATE INDEX IF NOT EXISTS idx_routines_due ON routines(enabled, next_run_at);
+        CREATE INDEX IF NOT EXISTS idx_tasks_bucket ON tasks(bucket, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_approvals_status_time ON approvals(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
+        CREATE INDEX IF NOT EXISTS idx_goals_agent_status ON goals(agent_id, status);
+        ",
+    )?;
+    add_column_if_missing(conn, "agents", "model", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "routines",
+        "schedule_kind",
+        "TEXT NOT NULL DEFAULT 'interval'",
+    )?;
+    add_column_if_missing(conn, "routines", "schedule_time", "TEXT")?;
+    add_column_if_missing(conn, "routines", "timezone", "TEXT")?;
+    add_column_if_missing(conn, "routines", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "routines", "last_error", "TEXT")?;
+    conn.execute_batch("PRAGMA user_version = 2;")?;
+    Ok(())
+}
+
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == column) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_database_migrates_preserving_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE agents (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+                    avatar_emoji TEXT NOT NULL, avatar_color TEXT NOT NULL,
+                    system_prompt TEXT NOT NULL, workspace_path TEXT NOT NULL,
+                    opencode_session_id TEXT, status TEXT NOT NULL,
+                    unread_count INTEGER NOT NULL DEFAULT 0,
+                    last_message_preview TEXT NOT NULL DEFAULT '',
+                    last_active_at TEXT NOT NULL, created_at TEXT NOT NULL);
+                 INSERT INTO agents VALUES
+                    ('a1','A','R','x','#000','p','.','sess-1','idle',0,'',
+                     '2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let agents = db.list_agents().unwrap();
+        assert_eq!(agents.len(), 1, "existing row preserved, no reseeding");
+        assert_eq!(agents[0].opencode_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(agents[0].model, None);
+        let v: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
+        let run = db.create_run("a1", "chat", "t", None, "prev").unwrap();
+        assert_eq!(run.status, "queued");
+        let ev = db
+            .append_run_event(&run.id, "text", &serde_json::json!({"delta": "hi"}))
+            .unwrap();
+        assert_eq!(ev.seq, 1);
+        let ev2 = db
+            .append_run_event(&run.id, "text", &serde_json::json!({"delta": "yo"}))
+            .unwrap();
+        assert_eq!(ev2.seq, 2);
     }
 }
