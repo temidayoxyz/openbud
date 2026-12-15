@@ -263,9 +263,27 @@ impl Database {
 
         // Seed goals
         let goals = vec![
-            ("chief-of-staff", "Keep daily priorities & open loops clear", "0 unresolved blockers", "active", 65_i64),
-            ("code-watcher", "Maintain zero failing tests across local repos", "100% passing checks", "active", 80_i64),
-            ("research-muse", "Consolidate architecture notes into long-term memory", "Weekly dreaming digest", "active", 45_i64),
+            (
+                "chief-of-staff",
+                "Keep daily priorities & open loops clear",
+                "0 unresolved blockers",
+                "active",
+                65_i64,
+            ),
+            (
+                "code-watcher",
+                "Maintain zero failing tests across local repos",
+                "100% passing checks",
+                "active",
+                80_i64,
+            ),
+            (
+                "research-muse",
+                "Consolidate architecture notes into long-term memory",
+                "Weekly dreaming digest",
+                "active",
+                45_i64,
+            ),
         ];
         for (agent_id, title, metric, status, progress) in goals {
             conn.execute(
@@ -292,31 +310,95 @@ impl Database {
 
         // Seed tasks (Duet / Spark style)
         let tasks = vec![
-            ("chief-of-staff", "Initial workspace scan", "Needs input · Approve baseline workspace check", "needs_input"),
-            ("research-muse", "Persistent Agents architecture brief", "Ready for review · Synthesized 4 core pillars", "ready_for_review"),
-            ("code-watcher", "OpenCode runtime heartbeat", "Working · Monitoring local serve daemon", "working"),
+            (
+                "chief-of-staff",
+                "Initial workspace scan",
+                "Needs input · Approve baseline workspace check",
+                "needs_input",
+            ),
+            (
+                "research-muse",
+                "Persistent Agents architecture brief",
+                "Ready for review · Synthesized 4 core pillars",
+                "ready_for_review",
+            ),
+            (
+                "code-watcher",
+                "OpenCode runtime heartbeat",
+                "Working · Monitoring local serve daemon",
+                "working",
+            ),
         ];
         for (agent_id, title, subtitle, bucket) in tasks {
             conn.execute(
                 "INSERT INTO tasks (id, agent_id, title, subtitle, bucket, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![Uuid::new_v4().to_string(), agent_id, title, subtitle, bucket, now_s],
+                params![
+                    Uuid::new_v4().to_string(),
+                    agent_id,
+                    title,
+                    subtitle,
+                    bucket,
+                    now_s
+                ],
             )?;
         }
 
         // Seed connectors (Muse style)
         let connectors = vec![
-            ("opencode-local", "OpenCode Runtime", "Runtime", "Local OpenCode HTTP daemon (`opencode serve`) for sessions, tools & subagents", true, "local:4096"),
-            ("local-fs", "Local Workspace Files", "Filesystem", "Scoped read/write access to your configured project directory & memory/", true, "workspace"),
-            ("git-cli", "Git & Repository Context", "Developer", "Read-only branch, status, and diff inspection in local repositories", true, "read-only"),
-            ("github-mcp", "GitHub (MCP)", "Developer", "Issues, PRs, and repository notifications via MCP", false, "disconnected"),
-            ("gmail-mcp", "Gmail & Calendar (MCP)", "Productivity", "Read-only digests and drafted replies with approval gate", false, "disconnected"),
+            (
+                "opencode-local",
+                "OpenCode Runtime",
+                "Runtime",
+                "Local OpenCode HTTP daemon (`opencode serve`) for sessions, tools & subagents",
+                true,
+                "local:4096",
+            ),
+            (
+                "local-fs",
+                "Local Workspace Files",
+                "Filesystem",
+                "Scoped read/write access to your configured project directory & memory/",
+                true,
+                "workspace",
+            ),
+            (
+                "git-cli",
+                "Git & Repository Context",
+                "Developer",
+                "Read-only branch, status, and diff inspection in local repositories",
+                true,
+                "read-only",
+            ),
+            (
+                "github-mcp",
+                "GitHub (MCP)",
+                "Developer",
+                "Issues, PRs, and repository notifications via MCP",
+                false,
+                "disconnected",
+            ),
+            (
+                "gmail-mcp",
+                "Gmail & Calendar (MCP)",
+                "Productivity",
+                "Read-only digests and drafted replies with approval gate",
+                false,
+                "disconnected",
+            ),
         ];
         for (id, name, category, desc, connected, scope) in connectors {
             conn.execute(
                 "INSERT INTO connectors (id, name, category, description, connected, scope)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, name, category, desc, if connected { 1 } else { 0 }, scope],
+                params![
+                    id,
+                    name,
+                    category,
+                    desc,
+                    if connected { 1 } else { 0 },
+                    scope
+                ],
             )?;
         }
 
@@ -412,7 +494,9 @@ impl Database {
             role: req.role.clone(),
             avatar_emoji: req.avatar_emoji.unwrap_or_else(|| "✨".to_string()),
             avatar_color: req.avatar_color.unwrap_or_else(|| "#6366F1".to_string()),
-            system_prompt: req.system_prompt.unwrap_or_else(|| format!("You are a persistent OpenBud companion. Role: {}", req.role)),
+            system_prompt: req.system_prompt.unwrap_or_else(|| {
+                format!("You are a persistent OpenBud companion. Role: {}", req.role)
+            }),
             workspace_path: req.workspace_path.unwrap_or_else(|| ".".to_string()),
             opencode_session_id: None,
             status: "idle".to_string(),
@@ -472,7 +556,10 @@ impl Database {
     pub fn mark_agent_read(&self, agent_id: &str) -> Result<Option<Agent>> {
         {
             let conn = self.conn.lock().unwrap();
-            conn.execute("UPDATE agents SET unread_count = 0 WHERE id = ?1", [agent_id])?;
+            conn.execute(
+                "UPDATE agents SET unread_count = 0 WHERE id = ?1",
+                [agent_id],
+            )?;
         }
         self.get_agent(agent_id)
     }
@@ -591,7 +678,15 @@ impl Database {
         conn.execute(
             "INSERT INTO goals (id, agent_id, title, target_metric, status, progress, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![goal.id, goal.agent_id, goal.title, goal.target_metric, goal.status, goal.progress, goal.created_at],
+            params![
+                goal.id,
+                goal.agent_id,
+                goal.title,
+                goal.target_metric,
+                goal.status,
+                goal.progress,
+                goal.created_at
+            ],
         )?;
         Ok(goal)
     }
@@ -742,7 +837,13 @@ impl Database {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn upsert_task(&self, agent_id: &str, title: &str, subtitle: &str, bucket: &str) -> Result<TaskItem> {
+    pub fn upsert_task(
+        &self,
+        agent_id: &str,
+        title: &str,
+        subtitle: &str,
+        bucket: &str,
+    ) -> Result<TaskItem> {
         let now = Utc::now().to_rfc3339();
         let task = TaskItem {
             id: Uuid::new_v4().to_string(),
@@ -757,7 +858,15 @@ impl Database {
         conn.execute(
             "INSERT INTO tasks (id, agent_id, title, subtitle, bucket, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![task.id, task.agent_id, task.title, task.subtitle, task.bucket, task.created_at, task.updated_at],
+            params![
+                task.id,
+                task.agent_id,
+                task.title,
+                task.subtitle,
+                task.bucket,
+                task.created_at,
+                task.updated_at
+            ],
         )?;
         Ok(task)
     }
@@ -829,7 +938,10 @@ impl Database {
         for (msg_id, payload_str) in msg_rows {
             if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                 if let Some(obj) = val.as_object_mut() {
-                    obj.insert("status".to_string(), serde_json::Value::String(status.to_string()));
+                    obj.insert(
+                        "status".to_string(),
+                        serde_json::Value::String(status.to_string()),
+                    );
                 }
                 conn.execute(
                     "UPDATE messages SET card_payload = ?2 WHERE id = ?1",
@@ -878,7 +990,11 @@ impl Database {
     }
 
     pub fn toggle_connector(&self, id: &str, connected: bool) -> Result<Option<Connector>> {
-        let scope = if connected { "local-scoped" } else { "disconnected" };
+        let scope = if connected {
+            "local-scoped"
+        } else {
+            "disconnected"
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE connectors SET connected = ?2, scope = ?3 WHERE id = ?1",
@@ -901,7 +1017,13 @@ impl Database {
         Ok(rows.next().transpose()?)
     }
 
-    pub fn add_audit(&self, agent_id: Option<&str>, event_type: &str, summary: &str, details: Option<&str>) -> Result<AuditLog> {
+    pub fn add_audit(
+        &self,
+        agent_id: Option<&str>,
+        event_type: &str,
+        summary: &str,
+        details: Option<&str>,
+    ) -> Result<AuditLog> {
         let log = AuditLog {
             id: Uuid::new_v4().to_string(),
             agent_id: agent_id.map(|s| s.to_string()),
@@ -914,7 +1036,14 @@ impl Database {
         conn.execute(
             "INSERT INTO audit_logs (id, agent_id, event_type, summary, details, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![log.id, log.agent_id, log.event_type, log.summary, log.details, log.created_at],
+            params![
+                log.id,
+                log.agent_id,
+                log.event_type,
+                log.summary,
+                log.details,
+                log.created_at
+            ],
         )?;
         Ok(log)
     }

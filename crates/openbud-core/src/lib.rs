@@ -24,7 +24,11 @@ pub struct OpenBudEngine {
 }
 
 impl OpenBudEngine {
-    pub async fn init(data_dir: PathBuf, workspace_dir: PathBuf, opencode_port: u16) -> Result<Self> {
+    pub async fn init(
+        data_dir: PathBuf,
+        workspace_dir: PathBuf,
+        opencode_port: u16,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let db = Database::open(&data_dir.join("openbud.db"))?;
         let memory = MemoryStore::new(data_dir.join("memory"))?;
@@ -75,7 +79,9 @@ impl OpenBudEngine {
             st.kill_switch_paused = paused;
             st.clone()
         };
-        let _ = self.events.send(ServerEvent::RuntimeStatusChanged(updated.clone()));
+        let _ = self
+            .events
+            .send(ServerEvent::RuntimeStatusChanged(updated.clone()));
         updated
     }
 
@@ -98,7 +104,9 @@ impl OpenBudEngine {
             st.kill_switch_paused = paused;
             st.clone()
         };
-        let _ = self.events.send(ServerEvent::RuntimeStatusChanged(updated.clone()));
+        let _ = self
+            .events
+            .send(ServerEvent::RuntimeStatusChanged(updated.clone()));
         Ok(updated)
     }
 
@@ -108,7 +116,9 @@ impl OpenBudEngine {
             .get_agent(agent_id)?
             .ok_or_else(|| anyhow!("Agent not found: {}", agent_id))?;
 
-        let user_msg = self.db.add_message(agent_id, "user", &req.content, None, None)?;
+        let user_msg = self
+            .db
+            .add_message(agent_id, "user", &req.content, None, None)?;
         let _ = self.events.send(ServerEvent::MessageCreated(user_msg));
 
         if let Some(updated_agent) = self.db.update_agent_runtime(
@@ -133,7 +143,9 @@ impl OpenBudEngine {
         let assistant_msg = self
             .db
             .add_message(agent_id, "assistant", &reply_text, None, None)?;
-        let _ = self.events.send(ServerEvent::MessageCreated(assistant_msg.clone()));
+        let _ = self
+            .events
+            .send(ServerEvent::MessageCreated(assistant_msg.clone()));
 
         if let Some(updated_agent) = self.db.update_agent_runtime(
             agent_id,
@@ -156,7 +168,11 @@ impl OpenBudEngine {
         Ok(assistant_msg)
     }
 
-    async fn invoke_agent_runtime(&self, agent: &Agent, full_prompt: &str) -> (String, Option<String>) {
+    async fn invoke_agent_runtime(
+        &self,
+        agent: &Agent,
+        full_prompt: &str,
+    ) -> (String, Option<String>) {
         if self.opencode.health_check().await {
             let mut session_id = agent.opencode_session_id.clone();
             if session_id.is_none() {
@@ -198,7 +214,9 @@ impl OpenBudEngine {
             .ok_or_else(|| anyhow!("Routine not found: {}", routine_id))?;
 
         if self.db.is_kill_switch_paused().unwrap_or(false) {
-            return Err(anyhow!("Kill switch is active; resume OpenBud before running routines."));
+            return Err(anyhow!(
+                "Kill switch is active; resume OpenBud before running routines."
+            ));
         }
 
         let agent = self
@@ -206,9 +224,9 @@ impl OpenBudEngine {
             .get_agent(&routine.agent_id)?
             .ok_or_else(|| anyhow!("Agent not found for routine"))?;
 
-        if let Some(updated_agent) =
-            self.db
-                .update_agent_runtime(&agent.id, "working", None, None, 0)?
+        if let Some(updated_agent) = self
+            .db
+            .update_agent_runtime(&agent.id, "working", None, None, 0)?
         {
             let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
         }
@@ -224,13 +242,9 @@ impl OpenBudEngine {
             "schedule": routine.schedule_label,
             "items": [truncate_preview(&reply)]
         });
-        let msg = self.db.add_message(
-            &agent.id,
-            "assistant",
-            &reply,
-            Some("routine"),
-            Some(card),
-        )?;
+        let msg =
+            self.db
+                .add_message(&agent.id, "assistant", &reply, Some("routine"), Some(card))?;
         let _ = self.events.send(ServerEvent::MessageCreated(msg));
 
         let task = self.db.upsert_task(
@@ -288,9 +302,9 @@ impl OpenBudEngine {
             .add_message(&req.agent_id, "assistant", &reply, None, None)?;
         let _ = self.events.send(ServerEvent::MessageCreated(msg));
 
-        if let Some(updated_agent) = self
-            .db
-            .update_agent_runtime(&req.agent_id, "idle", None, Some(&reply), 0)?
+        if let Some(updated_agent) =
+            self.db
+                .update_agent_runtime(&req.agent_id, "idle", None, Some(&reply), 0)?
         {
             let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
         }
@@ -337,13 +351,9 @@ mod tests {
     #[tokio::test]
     async fn engine_initializes_and_dreams() {
         let tmp = TempDir::new().unwrap();
-        let engine = OpenBudEngine::init(
-            tmp.path().join("data"),
-            tmp.path().to_path_buf(),
-            49999,
-        )
-        .await
-        .unwrap();
+        let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), 49999)
+            .await
+            .unwrap();
 
         let agents = engine.db.list_agents().unwrap();
         assert_eq!(agents.len(), 4);

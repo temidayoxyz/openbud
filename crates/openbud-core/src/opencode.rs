@@ -79,7 +79,9 @@ impl OpenCodeClient {
 
         (
             false,
-            Some("opencode serve did not respond on health check; using local fallback".to_string()),
+            Some(
+                "opencode serve did not respond on health check; using local fallback".to_string(),
+            ),
         )
     }
 
@@ -89,7 +91,13 @@ impl OpenCodeClient {
             format!("{}/session", self.base_url),
         ];
         for url in candidates {
-            if let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(2)).send().await {
+            if let Ok(resp) = self
+                .http
+                .get(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     return true;
                 }
@@ -108,7 +116,10 @@ impl OpenCodeClient {
             .await?;
 
         if !resp.status().is_success() {
-            return Err(anyhow!("OpenCode create_session returned {}", resp.status()));
+            return Err(anyhow!(
+                "OpenCode create_session returned {}",
+                resp.status()
+            ));
         }
         let body: Value = resp.json().await?;
         body.get("id")

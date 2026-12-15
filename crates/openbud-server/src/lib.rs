@@ -9,11 +9,7 @@ use axum::{
     Json, Router,
 };
 use futures::stream::Stream;
-use openbud_core::{
-    models::*,
-    scheduler::spawn_scheduler,
-    OpenBudEngine,
-};
+use openbud_core::{models::*, scheduler::spawn_scheduler, OpenBudEngine};
 use rust_embed::Embed;
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -97,7 +93,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/events", get(sse_events))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}/read", post(mark_agent_read))
-        .route("/agents/{id}/messages", get(list_messages).post(send_message))
+        .route(
+            "/agents/{id}/messages",
+            get(list_messages).post(send_message),
+        )
         .route("/goals", get(list_goals).post(create_goal))
         .route("/routines", get(list_routines).post(create_routine))
         .route("/routines/{id}/toggle", post(toggle_routine))
@@ -164,8 +163,15 @@ async fn sse_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn list_agents(State(state): State<AppState>) -> Result<Json<Vec<Agent>>, (StatusCode, String)> {
-    state.engine.db.list_agents().map(Json).map_err(internal_err)
+async fn list_agents(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Agent>>, (StatusCode, String)> {
+    state
+        .engine
+        .db
+        .list_agents()
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn create_agent(
@@ -173,7 +179,10 @@ async fn create_agent(
     Json(req): Json<CreateAgentRequest>,
 ) -> Result<Json<Agent>, (StatusCode, String)> {
     let agent = state.engine.db.create_agent(req).map_err(internal_err)?;
-    let _ = state.engine.events.send(ServerEvent::AgentUpdated(agent.clone()));
+    let _ = state
+        .engine
+        .events
+        .send(ServerEvent::AgentUpdated(agent.clone()));
     Ok(Json(agent))
 }
 
@@ -183,7 +192,10 @@ async fn mark_agent_read(
 ) -> Result<Json<Option<Agent>>, (StatusCode, String)> {
     let agent = state.engine.db.mark_agent_read(&id).map_err(internal_err)?;
     if let Some(ref a) = agent {
-        let _ = state.engine.events.send(ServerEvent::AgentUpdated(a.clone()));
+        let _ = state
+            .engine
+            .events
+            .send(ServerEvent::AgentUpdated(a.clone()));
     }
     Ok(Json(agent))
 }
@@ -192,7 +204,12 @@ async fn list_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Message>>, (StatusCode, String)> {
-    state.engine.db.list_messages(&id).map(Json).map_err(internal_err)
+    state
+        .engine
+        .db
+        .list_messages(&id)
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn send_message(
@@ -224,7 +241,12 @@ async fn create_goal(
     State(state): State<AppState>,
     Json(req): Json<CreateGoalRequest>,
 ) -> Result<Json<Goal>, (StatusCode, String)> {
-    state.engine.db.create_goal(req).map(Json).map_err(internal_err)
+    state
+        .engine
+        .db
+        .create_goal(req)
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn list_routines(
@@ -262,7 +284,10 @@ async fn toggle_routine(
         .toggle_routine(&id, body.enabled)
         .map_err(internal_err)?;
     if let Some(ref r) = routine {
-        let _ = state.engine.events.send(ServerEvent::RoutineUpdated(r.clone()));
+        let _ = state
+            .engine
+            .events
+            .send(ServerEvent::RoutineUpdated(r.clone()));
     }
     Ok(Json(routine))
 }
@@ -279,7 +304,9 @@ async fn run_routine_now(
         .map_err(internal_err)
 }
 
-async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<TaskItem>>, (StatusCode, String)> {
+async fn list_tasks(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TaskItem>>, (StatusCode, String)> {
     state.engine.db.list_tasks().map(Json).map_err(internal_err)
 }
 
@@ -294,7 +321,10 @@ async fn update_task_bucket(
         .resolve_task(&id, &body.bucket)
         .map_err(internal_err)?;
     if let Some(ref t) = task {
-        let _ = state.engine.events.send(ServerEvent::TaskUpdated(t.clone()));
+        let _ = state
+            .engine
+            .events
+            .send(ServerEvent::TaskUpdated(t.clone()));
     }
     Ok(Json(task))
 }
@@ -302,7 +332,12 @@ async fn update_task_bucket(
 async fn list_approvals(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ApprovalRequest>>, (StatusCode, String)> {
-    state.engine.db.list_approvals().map(Json).map_err(internal_err)
+    state
+        .engine
+        .db
+        .list_approvals()
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn resolve_approval(
