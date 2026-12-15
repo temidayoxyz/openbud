@@ -52,10 +52,18 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [ ] OS notifications / tray badge (follow-up; tray Show/Quit + clean shutdown work)
 
 ## Phase 6 — Verification
-- [ ] Hermetic backend tests (fake OpenCode server): turns, approvals, scheduler, migration, recovery, security
-- [ ] Live acceptance tests 1–12 against installed OpenCode
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` green
-- [ ] `pnpm build` (tsc + vite) green; README updated; release-readiness assessment
+- [x] Hermetic backend tests (fake OpenCode v2 server): streaming permission flow, truthful failure, dreaming, scheduler backoff/overlap/trigger/goal-scan, migration v1→v2, boot reconciliation, origin policy (22 Rust tests)
+- [x] Live acceptance tests vs installed OpenCode v2.5.1 (temp data dirs; real `.openbud` untouched — verified byte-identical counts/sizes):
+  - T1 persistent conversation ✓ · T2 memory consolidate+retain ✓ · T3 independent routine artifact ✓
+  - T4 long turn ✓ (14s live; no 60s ceiling by design — async prompt + event collect, 2h cap)
+  - T5 approval: live server auto-allowed shell (asked=false); pause→decide→deliver→resume proven hermetically
+  - T6 daily schedule fired on time (14:09 UTC) and advanced ✓ · T7 mid-run kill → reboot reconciled to `interrupted` ✓
+  - T8 opencode killed → next turn respawned and succeeded ✓ · T9 kill switch blocked trigger live ✓
+  - T10 memory isolation ✓ + workspace file isolation ✓ · T11 composer-preservation component tests (3) + resync-on-reconnect code ✓
+  - T12 web live-verified; desktop compiles (`cargo check`), same server core + unified data dir; GUI launch not performed (documented)
+- [x] `cargo fmt --check`, `cargo clippy --all-targets` (0 warnings), `cargo test` (22), `pnpm test` (3), `pnpm build`, Tauri check — all green
+- [x] README rewritten; `docs/DECISIONS.md` (ADRs); release-readiness assessment in final report
+- [x] Live testing found and fixed 4 product bugs: Windows `.cmd` spawn resolution, server password auth (401), v2 `{data}` envelope, dead-child respawn supervision
 
 ## Audit finding cross-reference
 All 26 lettered defects (A1–A26 in mandate §2A) map to phases above; status updated per commit.
