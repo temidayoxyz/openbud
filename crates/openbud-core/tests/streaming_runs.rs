@@ -1,0 +1,439 @@
+//! Hermetic end-to-end tests for the streaming run executor against a fake
+//! OpenCode v2 server (loopback TCP, no real `opencode` process spawned).
+//!
+//! Covers: permission interruption pausing a run until the user decides and
+//! the decision being delivered to the server; execution failure surfacing
+//! truthfully (no fabricated assistant reply, run marked failed, audit entry).
+
+use openbud_core::{models::SendMessageRequest, OpenBudEngine};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    PermissionFlow,
+    FailExecution,
+}
+
+#[derive(Clone)]
+struct FakeState {
+    mode: Mode,
+    events_writer: Arc<Mutex<Option<tokio::net::tcp::OwnedWriteHalf>>>,
+    decision: Arc<Mutex<Option<String>>>,
+}
+
+async fn start_fake(mode: Mode) -> (u16, FakeState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = FakeState {
+        mode,
+        events_writer: Arc::new(Mutex::new(None)),
+        decision: Arc::new(Mutex::new(None)),
+    };
+    let accept_state = state.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let s = accept_state.clone();
+            tokio::spawn(async move {
+                handle_conn(stream, s).await;
+            });
+        }
+    });
+            }
+        }
+    });
+    (port, state)
+}
+
+fn header_end(data: &[u8]) -> Option<usize> {
+    data.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let mut buf = [0u8; 8192];
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let n = stream.read(&mut buf).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if let Some(pos) = header_end(&data) {
+            let header_text = String::from_utf8_lossy(&data[..pos]).to_lowercase();
+            let clen: usize = header_text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            if data.len() >= pos + 4 + clen {
+                let text = String::from_utf8_lossy(&data).to_string();
+                let first = text.lines().next().unwrap_or("").to_string();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&data[pos + 4..pos + 4 + clen]).to_string();
+                return Some((method, path, body));
+            }
+            if data.len() > 1_000_000 {
+                return None;
+            }
+        }
+    }
+}
+
+async fn respond(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let msg = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(msg.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn send_event(state: &FakeState, event_type: &str, data: serde_json::Value) {
+    // Wait (briefly) for the event subscription to be registered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let mut guard = state.events_writer.lock().await;
+            if let Some(writer) = guard.as_mut() {
+                let frame = format!(
+                    "data: {}\n\n",
+                    json!({ "type": event_type, "data": data })
+                );
+                let _ = writer.write_all(frame.as_bytes()).await;
+                let _ = writer.flush().await;
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "no event subscriber registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn emit_sequence(state: FakeState) {
+    let sid = "sess-fake-1";
+    match state.mode {
+        Mode::FailExecution => {
+            send_event(
+                &state,
+                "session.execution.failed",
+                json!({ "sessionID": sid, "error": { "message": "boom: upstream exploded" } }),
+            )
+            .await;
+        }
+        Mode::PermissionFlow => {
+            send_event(
+                &state,
+                "session.text.delta",
+                json!({ "sessionID": sid, "ordinal": 0, "delta": "Hello " }),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.text.delta",
+                json!({ "sessionID": sid, "ordinal": 0, "delta": "world" }),
+            )
+            .await;
+            send_event(
+                &state,
+                "permission.asked",
+                json!({
+                    "sessionID": sid,
+                    "request": { "id": "perm-1", "permission": "bash", "patterns": ["cargo test"] }
+                }),
+            )
+            .await;
+            // Park until the test user decision is delivered.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if state.decision.lock().await.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "test never delivered a decision");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            send_event(
+                &state,
+                "session.text.delta",
+                json!({ "sessionID": sid, "ordinal": 0, "delta": " done" }),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.execution.succeeded",
+                json!({ "sessionID": sid }),
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_conn(mut stream: TcpStream, state: FakeState) {
+    let Some((method, path, body)) = read_request(&mut stream).await else {
+        return;
+    };
+    let route = path.split('?').next().unwrap_or("").to_string();
+
+    if route == "/api/event" {
+        let headers =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = stream.flush().await;
+        let (mut reader, writer) = stream.into_split();
+        *state.events_writer.lock().await = Some(writer);
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        return;
+    }
+
+    if route == "/api/info" {
+        respond(
+            &mut stream,
+            200,
+            &json!({ "version": "fake-2.5.1" }).to_string(),
+        )
+        .await;
+        return;
+    }
+    if route == "/api/session" && method == "POST" {
+        respond(
+            &mut stream,
+            200,
+            &json!({ "id": "sess-fake-1" }).to_string(),
+        )
+        .await;
+        return;
+    }
+    if route.ends_with("/prompt") && method == "POST" {
+        respond(&mut stream, 200, "{}").await;
+        let s = state.clone();
+        tokio::spawn(async move {
+            emit_sequence(s).await;
+        });
+        return;
+    }
+    if route.contains("/permission/") && route.ends_with("/reply") && method == "POST" {
+        let decision = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("decision")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.to_string())
+            });
+        *state.decision.lock().await = decision;
+        respond(&mut stream, 200, "{}").await;
+        return;
+    }
+    if route.ends_with("/interrupt") && method == "POST" {
+        respond(&mut stream, 200, "{}").await;
+        return;
+    }
+    respond(&mut stream, 404, "{}").await;
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, timeout_secs: u64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if check() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn permission_flow_pauses_resumes_and_completes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, fake) = start_fake(Mode::PermissionFlow).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+
+    let user = engine
+        .send_message(
+            "chief-of-staff",
+            SendMessageRequest {
+                content: "Please run the test suite".to_string(),
+                steering_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(user.role, "user");
+
+    // Run reaches the permission pause and surfaces an approval.
+    wait_until(
+        || {
+            engine
+                .db
+                .list_runs(Some("chief-of-staff"), 5)
+                .map(|runs| {
+                    runs.first()
+                        .map(|r| r.status == "waiting_approval")
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        },
+        10,
+        "run to reach waiting_approval",
+    )
+    .await;
+
+    let approvals = engine.db.list_approvals().unwrap();
+    // The seed data carries its own pending approval; ours is the live one
+    // bound to the fake server's permission request.
+    let pending: Vec<_> = approvals
+        .iter()
+        .filter(|a| {
+            a.status == "pending"
+                && a.payload
+                    .get("permission_request_id")
+                    .and_then(|v| v.as_str())
+                    == Some("perm-1")
+        })
+        .collect();
+    assert_eq!(
+        pending.len(),
+        1,
+        "expected exactly one live pending approval"
+    );
+    assert_eq!(
+        pending[0]
+            .payload
+            .get("permission_request_id")
+            .and_then(|v| v.as_str()),
+        Some("perm-1")
+    );
+    assert!(pending[0].title.contains("bash"));
+
+    // Chat surface shows the approval card.
+    let messages = engine.db.list_messages("chief-of-staff").unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.card_type.as_deref() == Some("approval")),
+        "approval card message should exist"
+    );
+
+    // Approve: the decision must actually be delivered to the server.
+    engine.resolve_approval(&pending[0].id, true).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fake.decision.lock().await.as_deref() == Some("once") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "decision never delivered to fake server"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Run completes with the assembled streamed text.
+    wait_until(
+        || {
+            engine
+                .db
+                .list_runs(Some("chief-of-staff"), 5)
+                .map(|runs| {
+                    runs.first()
+                        .map(|r| r.status == "succeeded")
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        },
+        10,
+        "run to succeed",
+    )
+    .await;
+
+    let messages = engine.db.list_messages("chief-of-staff").unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.content.contains("Hello world done")),
+        "assistant reply should contain streamed text, got: {:?}",
+        messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+    let agent = engine.db.get_agent("chief-of-staff").unwrap().unwrap();
+    assert_eq!(agent.opencode_session_id.as_deref(), Some("sess-fake-1"));
+    let runs = engine.db.list_runs(Some("chief-of-staff"), 5).unwrap();
+    let events = engine.db.list_run_events(&runs[0].id).unwrap();
+    assert!(events.iter().any(|e| e.kind == "text"));
+    assert!(events.iter().any(|e| e.kind == "permission"));
+}
+
+#[tokio::test]
+async fn execution_failure_is_truthful() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, _fake) = start_fake(Mode::FailExecution).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+
+    engine
+        .send_message(
+            "chief-of-staff",
+            SendMessageRequest {
+                content: "Do something that will fail".to_string(),
+                steering_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    wait_until(
+        || {
+            engine
+                .db
+                .list_runs(Some("chief-of-staff"), 5)
+                .map(|runs| runs.first().map(|r| r.status == "failed").unwrap_or(false))
+                .unwrap_or(false)
+        },
+        10,
+        "run to fail",
+    )
+    .await;
+
+    let runs = engine.db.list_runs(Some("chief-of-staff"), 5).unwrap();
+    let err = runs[0].error.clone().unwrap_or_default();
+    assert!(
+        err.contains("boom"),
+        "run error should carry server message: {err}"
+    );
+
+    let messages = engine.db.list_messages("chief-of-staff").unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.role == "system" && m.card_type.as_deref() == Some("error")),
+        "a truthful system error card should exist"
+    );
+    assert!(
+        !messages.iter().any(|m| m.content.contains("Got it")),
+        "no fabricated fallback reply may appear"
+    );
+    let audit = engine.db.list_audit_logs(50).unwrap();
+    assert!(
+        audit.iter().any(|a| a.event_type == "turn_failed"),
+        "failure must be audited as turn_failed"
+    );
+    let agent = engine.db.get_agent("chief-of-staff").unwrap().unwrap();
+    assert_eq!(agent.status, "idle");
+}

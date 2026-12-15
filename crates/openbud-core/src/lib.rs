@@ -16,6 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock};
 
+/// Per-workspace OpenCode servers: workspace key -> (client, port).
+type ClientPool = Arc<Mutex<HashMap<String, (Arc<OpenCodeClient>, u16)>>>;
+
+/// Context for one in-flight streamed turn (server client + workspace +
+/// provider session), threaded through permission handling.
+struct TurnContext<'a> {
+    client: &'a Arc<OpenCodeClient>,
+    workspace_key: &'a str,
+    session_id: &'a str,
+}
+
 #[derive(Clone)]
 pub struct OpenBudEngine {
     pub db: Database,
@@ -25,9 +36,8 @@ pub struct OpenBudEngine {
     status: Arc<RwLock<RuntimeStatus>>,
     opencode_port: u16,
     data_dir: PathBuf,
-    /// Per-workspace OpenCode servers: workspace key -> (client, port).
     /// Seeded with the default workspace backed by `opencode` above.
-    pool: Arc<Mutex<HashMap<String, (Arc<OpenCodeClient>, u16)>>>,
+    pool: ClientPool,
     next_port: Arc<Mutex<u16>>,
     /// Per-agent execution locks: one run at a time per agent.
     agent_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -480,11 +490,13 @@ impl OpenBudEngine {
                     }
                 }
                 self.handle_permission_event(
+                    &TurnContext {
+                        client: &client,
+                        workspace_key: &workspace_key,
+                        session_id: &session_id,
+                    },
                     run,
                     agent,
-                    &client,
-                    &workspace_key,
-                    &session_id,
                     &ev,
                     cancel,
                 )
@@ -565,14 +577,15 @@ impl OpenBudEngine {
     /// sent, so a decision can never be delivered twice or faked.
     async fn handle_permission_event(
         &self,
+        ctx: &TurnContext<'_>,
         run: &Run,
         agent: &Agent,
-        client: &Arc<OpenCodeClient>,
-        workspace_key: &str,
-        session_id: &str,
         ev: &OpenCodeEvent,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        let client = ctx.client;
+        let workspace_key = ctx.workspace_key;
+        let session_id = ctx.session_id;
         let request = ev
             .data
             .get("request")

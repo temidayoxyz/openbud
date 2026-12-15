@@ -18,7 +18,7 @@ pub fn spawn_scheduler(engine: OpenBudEngine) {
 
             // Runtime supervision (~60s cadence): re-probe OpenCode health,
             // respawn the default server if it died, keep the UI truthful.
-            if tick_count % 4 == 0 {
+            if tick_count.is_multiple_of(4) {
                 engine.refresh_runtime_status().await;
             }
 
