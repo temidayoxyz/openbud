@@ -15,6 +15,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        run: npm install -g pnpm
+
+      # Frontend first: openbud-server embeds web/dist at compile time.
+      - name: Frontend install
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend tests
+        working-directory: web
+        run: pnpm test
+
+      - name: Frontend build
+        working-directory: web
+        run: pnpm build
+
       - name: Install Rust (stable, fmt + clippy)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -28,26 +49,6 @@ jobs:
 
       - name: Rust tests
         run: cargo test
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install pnpm
-        run: npm install -g pnpm
-
-      - name: Frontend install
-        working-directory: web
-        run: pnpm install --frozen-lockfile
-
-      - name: Frontend tests
-        working-directory: web
-        run: pnpm test
-
-      - name: Frontend build
-        working-directory: web
-        run: pnpm build
 
       - name: Linux Tauri dependencies
         run: |
