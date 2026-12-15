@@ -1,0 +1,939 @@
+use crate::models::*;
+use anyhow::Result;
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        db.seed_if_empty()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                avatar_emoji TEXT NOT NULL,
+                avatar_color TEXT NOT NULL,
+                system_prompt TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                opencode_session_id TEXT,
+                status TEXT NOT NULL,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                last_message_preview TEXT NOT NULL DEFAULT '',
+                last_active_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                card_type TEXT,
+                card_payload TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                target_metric TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS routines (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                schedule_label TEXT NOT NULL,
+                interval_seconds INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT,
+                next_run_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT,
+                FOREIGN KEY(agent_id) REFERENCES agents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS connectors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                description TEXT NOT NULL,
+                connected INTEGER NOT NULL DEFAULT 0,
+                scope TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details TEXT,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn seed_if_empty(&self) -> Result<()> {
+        let count: i64 = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?
+        };
+        if count > 0 {
+            return Ok(());
+        }
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let in_1h = (now + Duration::hours(1)).to_rfc3339();
+        let in_6h = (now + Duration::hours(6)).to_rfc3339();
+        let in_24h = (now + Duration::hours(24)).to_rfc3339();
+
+        let agents = vec![
+            (
+                "chief-of-staff",
+                "Chief of Staff",
+                "Coordinates goals, daily digests & priorities",
+                "🟣",
+                "#7C5CFF",
+                "You are Chief of Staff, a calm, proactive persistent companion. Help the user stay on top of priorities, summarize workspace activity, and coordinate other OpenBud companions.",
+                "needs_input",
+                1_i64,
+                "Morning priorities digest ready — 1 action needs your approval.",
+            ),
+            (
+                "code-watcher",
+                "Code Watcher",
+                "Monitors local repos, tests & PR readiness",
+                "🟢",
+                "#10B981",
+                "You are Code Watcher, a persistent engineering companion running on OpenCode. You inspect repositories, check git status, run tests when asked, and surface concise diffs.",
+                "idle",
+                0_i64,
+                "Watching local workspace. All checks clean.",
+            ),
+            (
+                "research-muse",
+                "Research Muse",
+                "Deep dives, synthesis & long-term memory notes",
+                "🟠",
+                "#F59E0B",
+                "You are Research Muse, a thoughtful research companion. You synthesize articles, organize notes in memory, and keep track of ongoing reading goals.",
+                "idle",
+                0_i64,
+                "Saved notes on Building Persistent Agents to memory.",
+            ),
+            (
+                "inbox-triage",
+                "Inbox & Tasks",
+                "Triages follow-ups, reminders & routines",
+                "🔵",
+                "#3B82F6",
+                "You are Inbox & Tasks, a structured companion that tracks open loops, reminders, and scheduled follow-ups.",
+                "idle",
+                0_i64,
+                "3 routines active. Next sweep at 6:00 PM.",
+            ),
+        ];
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('kill_switch_paused', 'false')",
+            [],
+        )?;
+
+        for (id, name, role, emoji, color, prompt, status, unread, preview) in &agents {
+            conn.execute(
+                "INSERT INTO agents (id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?11)",
+                params![id, name, role, emoji, color, prompt, ".", status, unread, preview, now_s],
+            )?;
+        }
+
+        // Seed initial conversation for Chief of Staff
+        let msg1_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO messages (id, agent_id, role, content, card_type, card_payload, created_at)
+             VALUES (?1, 'chief-of-staff', 'assistant', ?2, 'digest', ?3, ?4)",
+            params![
+                msg1_id,
+                "Good afternoon! I'm your local Chief of Staff running on OpenBud + OpenCode. Your memory workspace is initialized and routines are standing by.",
+                serde_json::json!({
+                    "title": "Workspace Ready",
+                    "items": [
+                        "4 persistent companions configured",
+                        "File-backed memory initialized (profile, goals, projects, learnings)",
+                        "OpenCode runtime bridge ready for local sessions"
+                    ]
+                })
+                .to_string(),
+                now_s
+            ],
+        )?;
+
+        let approval_id = Uuid::new_v4().to_string();
+        let msg2_id = Uuid::new_v4().to_string();
+        let approval_payload = serde_json::json!({
+            "approvalId": approval_id,
+            "title": "Run initial workspace health & git status check",
+            "description": "Allow Code Watcher to inspect the local workspace directory and record baseline project context in memory/projects.md.",
+            "actionKind": "shell",
+            "status": "pending"
+        });
+        conn.execute(
+            "INSERT INTO approvals (id, agent_id, title, description, action_kind, payload, status, created_at)
+             VALUES (?1, 'chief-of-staff', ?2, ?3, 'shell', ?4, 'pending', ?5)",
+            params![
+                approval_id,
+                "Run initial workspace health & git status check",
+                "Allow Code Watcher to inspect the local workspace directory and record baseline project context in memory/projects.md.",
+                approval_payload.to_string(),
+                now_s
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO messages (id, agent_id, role, content, card_type, card_payload, created_at)
+             VALUES (?1, 'chief-of-staff', 'assistant', ?2, 'approval', ?3, ?4)",
+            params![
+                msg2_id,
+                "Before I run my first automated workspace scan, please confirm this action:",
+                approval_payload.to_string(),
+                now_s
+            ],
+        )?;
+
+        // Seed goals
+        let goals = vec![
+            ("chief-of-staff", "Keep daily priorities & open loops clear", "0 unresolved blockers", "active", 65_i64),
+            ("code-watcher", "Maintain zero failing tests across local repos", "100% passing checks", "active", 80_i64),
+            ("research-muse", "Consolidate architecture notes into long-term memory", "Weekly dreaming digest", "active", 45_i64),
+        ];
+        for (agent_id, title, metric, status, progress) in goals {
+            conn.execute(
+                "INSERT INTO goals (id, agent_id, title, target_metric, status, progress, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![Uuid::new_v4().to_string(), agent_id, title, metric, status, progress, now_s],
+            )?;
+        }
+
+        // Seed routines
+        let routines = vec![
+            ("chief-of-staff", "Morning briefing", "Every day at 8:00 AM", 86400_i64, "Summarize active goals, pending approvals, and top 3 priorities for today.", true, &in_24h),
+            ("code-watcher", "Workspace health sweep", "Every 6 hours", 21600_i64, "Check workspace status and summarize any modified or untracked files.", true, &in_6h),
+            ("research-muse", "Memory dreaming consolidation", "Every 24 hours", 86400_i64, "Review recent conversations and distill durable preferences and project facts into memory/learnings.md.", true, &in_24h),
+            ("inbox-triage", "Open loops check-in", "Every 1 hour", 3600_i64, "Check if any tasks have been waiting in Needs Input for over 4 hours.", false, &in_1h),
+        ];
+        for (agent_id, title, label, interval, prompt, enabled, next_run) in routines {
+            conn.execute(
+                "INSERT INTO routines (id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+                params![Uuid::new_v4().to_string(), agent_id, title, label, interval, prompt, if enabled { 1 } else { 0 }, next_run, now_s],
+            )?;
+        }
+
+        // Seed tasks (Duet / Spark style)
+        let tasks = vec![
+            ("chief-of-staff", "Initial workspace scan", "Needs input · Approve baseline workspace check", "needs_input"),
+            ("research-muse", "Persistent Agents architecture brief", "Ready for review · Synthesized 4 core pillars", "ready_for_review"),
+            ("code-watcher", "OpenCode runtime heartbeat", "Working · Monitoring local serve daemon", "working"),
+        ];
+        for (agent_id, title, subtitle, bucket) in tasks {
+            conn.execute(
+                "INSERT INTO tasks (id, agent_id, title, subtitle, bucket, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![Uuid::new_v4().to_string(), agent_id, title, subtitle, bucket, now_s],
+            )?;
+        }
+
+        // Seed connectors (Muse style)
+        let connectors = vec![
+            ("opencode-local", "OpenCode Runtime", "Runtime", "Local OpenCode HTTP daemon (`opencode serve`) for sessions, tools & subagents", true, "local:4096"),
+            ("local-fs", "Local Workspace Files", "Filesystem", "Scoped read/write access to your configured project directory & memory/", true, "workspace"),
+            ("git-cli", "Git & Repository Context", "Developer", "Read-only branch, status, and diff inspection in local repositories", true, "read-only"),
+            ("github-mcp", "GitHub (MCP)", "Developer", "Issues, PRs, and repository notifications via MCP", false, "disconnected"),
+            ("gmail-mcp", "Gmail & Calendar (MCP)", "Productivity", "Read-only digests and drafted replies with approval gate", false, "disconnected"),
+        ];
+        for (id, name, category, desc, connected, scope) in connectors {
+            conn.execute(
+                "INSERT INTO connectors (id, name, category, description, connected, scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, category, desc, if connected { 1 } else { 0 }, scope],
+            )?;
+        }
+
+        conn.execute(
+            "INSERT INTO audit_logs (id, agent_id, event_type, summary, details, created_at)
+             VALUES (?1, NULL, 'system_init', 'OpenBud local workspace initialized', 'Seeded 4 persistent companions, routines, goals, and memory files.', ?2)",
+            params![Uuid::new_v4().to_string(), now_s],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn is_kill_switch_paused(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let val: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'kill_switch_paused'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "false".to_string());
+        Ok(val == "true")
+    }
+
+    pub fn set_kill_switch_paused(&self, paused: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('kill_switch_paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if paused { "true" } else { "false" }],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<Agent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at
+             FROM agents ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Agent {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                avatar_emoji: r.get(3)?,
+                avatar_color: r.get(4)?,
+                system_prompt: r.get(5)?,
+                workspace_path: r.get(6)?,
+                opencode_session_id: r.get(7)?,
+                status: r.get(8)?,
+                unread_count: r.get(9)?,
+                last_message_preview: r.get(10)?,
+                last_active_at: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at
+             FROM agents WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok(Agent {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                avatar_emoji: r.get(3)?,
+                avatar_color: r.get(4)?,
+                system_prompt: r.get(5)?,
+                workspace_path: r.get(6)?,
+                opencode_session_id: r.get(7)?,
+                status: r.get(8)?,
+                unread_count: r.get(9)?,
+                last_message_preview: r.get(10)?,
+                last_active_at: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn create_agent(&self, req: CreateAgentRequest) -> Result<Agent> {
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let agent = Agent {
+            id: id.clone(),
+            name: req.name,
+            role: req.role.clone(),
+            avatar_emoji: req.avatar_emoji.unwrap_or_else(|| "✨".to_string()),
+            avatar_color: req.avatar_color.unwrap_or_else(|| "#6366F1".to_string()),
+            system_prompt: req.system_prompt.unwrap_or_else(|| format!("You are a persistent OpenBud companion. Role: {}", req.role)),
+            workspace_path: req.workspace_path.unwrap_or_else(|| ".".to_string()),
+            opencode_session_id: None,
+            status: "idle".to_string(),
+            unread_count: 0,
+            last_message_preview: "Ready to help.".to_string(),
+            last_active_at: now.clone(),
+            created_at: now,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                agent.id,
+                agent.name,
+                agent.role,
+                agent.avatar_emoji,
+                agent.avatar_color,
+                agent.system_prompt,
+                agent.workspace_path,
+                agent.opencode_session_id,
+                agent.status,
+                agent.unread_count,
+                agent.last_message_preview,
+                agent.last_active_at,
+                agent.created_at
+            ],
+        )?;
+        Ok(agent)
+    }
+
+    pub fn update_agent_runtime(
+        &self,
+        agent_id: &str,
+        status: &str,
+        session_id: Option<&str>,
+        preview: Option<&str>,
+        unread_delta: i64,
+    ) -> Result<Option<Agent>> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE agents
+                 SET status = ?2,
+                     opencode_session_id = COALESCE(?3, opencode_session_id),
+                     last_message_preview = COALESCE(?4, last_message_preview),
+                     unread_count = MAX(0, unread_count + ?5),
+                     last_active_at = ?6
+                 WHERE id = ?1",
+                params![agent_id, status, session_id, preview, unread_delta, now],
+            )?;
+        }
+        self.get_agent(agent_id)
+    }
+
+    pub fn mark_agent_read(&self, agent_id: &str) -> Result<Option<Agent>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute("UPDATE agents SET unread_count = 0 WHERE id = ?1", [agent_id])?;
+        }
+        self.get_agent(agent_id)
+    }
+
+    pub fn list_messages(&self, agent_id: &str) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, role, content, card_type, card_payload, created_at
+             FROM messages WHERE agent_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([agent_id], |r| {
+            let payload_str: Option<String> = r.get(5)?;
+            let card_payload = payload_str.and_then(|s| serde_json::from_str(&s).ok());
+            Ok(Message {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                card_type: r.get(4)?,
+                card_payload,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn recent_messages_all(&self, limit: i64) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, role, content, card_type, card_payload, created_at
+             FROM messages ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            let payload_str: Option<String> = r.get(5)?;
+            let card_payload = payload_str.and_then(|s| serde_json::from_str(&s).ok());
+            Ok(Message {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                card_type: r.get(4)?,
+                card_payload,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_message(
+        &self,
+        agent_id: &str,
+        role: &str,
+        content: &str,
+        card_type: Option<&str>,
+        card_payload: Option<serde_json::Value>,
+    ) -> Result<Message> {
+        let now = Utc::now().to_rfc3339();
+        let msg = Message {
+            id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            card_type: card_type.map(|s| s.to_string()),
+            card_payload: card_payload.clone(),
+            created_at: now,
+        };
+        let payload_str = card_payload.map(|v| v.to_string());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO messages (id, agent_id, role, content, card_type, card_payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![msg.id, msg.agent_id, msg.role, msg.content, msg.card_type, payload_str, msg.created_at],
+        )?;
+        Ok(msg)
+    }
+
+    pub fn list_goals(&self, agent_id: Option<&str>) -> Result<Vec<Goal>> {
+        let conn = self.conn.lock().unwrap();
+        let query = if agent_id.is_some() {
+            "SELECT id, agent_id, title, target_metric, status, progress, created_at FROM goals WHERE agent_id = ?1 ORDER BY created_at DESC"
+        } else {
+            "SELECT id, agent_id, title, target_metric, status, progress, created_at FROM goals ORDER BY created_at DESC"
+        };
+        let mut stmt = conn.prepare(query)?;
+        let map_row = |r: &rusqlite::Row| {
+            Ok(Goal {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                target_metric: r.get(3)?,
+                status: r.get(4)?,
+                progress: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        };
+        let rows = if let Some(id) = agent_id {
+            stmt.query_map([id], map_row)?
+        } else {
+            stmt.query_map([], map_row)?
+        };
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_goal(&self, req: CreateGoalRequest) -> Result<Goal> {
+        let now = Utc::now().to_rfc3339();
+        let goal = Goal {
+            id: Uuid::new_v4().to_string(),
+            agent_id: req.agent_id,
+            title: req.title,
+            target_metric: req.target_metric,
+            status: "active".to_string(),
+            progress: 0,
+            created_at: now,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO goals (id, agent_id, title, target_metric, status, progress, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![goal.id, goal.agent_id, goal.title, goal.target_metric, goal.status, goal.progress, goal.created_at],
+        )?;
+        Ok(goal)
+    }
+
+    pub fn list_routines(&self, agent_id: Option<&str>) -> Result<Vec<Routine>> {
+        let conn = self.conn.lock().unwrap();
+        let query = if agent_id.is_some() {
+            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines WHERE agent_id = ?1 ORDER BY created_at ASC"
+        } else {
+            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines ORDER BY created_at ASC"
+        };
+        let mut stmt = conn.prepare(query)?;
+        let map_row = |r: &rusqlite::Row| {
+            let en: i64 = r.get(6)?;
+            Ok(Routine {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                schedule_label: r.get(3)?,
+                interval_seconds: r.get(4)?,
+                prompt: r.get(5)?,
+                enabled: en != 0,
+                last_run_at: r.get(7)?,
+                next_run_at: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        };
+        let rows = if let Some(id) = agent_id {
+            stmt.query_map([id], map_row)?
+        } else {
+            stmt.query_map([], map_row)?
+        };
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_routine(&self, req: CreateRoutineRequest) -> Result<Routine> {
+        let now = Utc::now();
+        let next_run = (now + Duration::seconds(req.interval_seconds.max(60))).to_rfc3339();
+        let routine = Routine {
+            id: Uuid::new_v4().to_string(),
+            agent_id: req.agent_id,
+            title: req.title,
+            schedule_label: req.schedule_label,
+            interval_seconds: req.interval_seconds.max(60),
+            prompt: req.prompt,
+            enabled: true,
+            last_run_at: None,
+            next_run_at: next_run,
+            created_at: now.to_rfc3339(),
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO routines (id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, NULL, ?7, ?8)",
+            params![routine.id, routine.agent_id, routine.title, routine.schedule_label, routine.interval_seconds, routine.prompt, routine.next_run_at, routine.created_at],
+        )?;
+        Ok(routine)
+    }
+
+    pub fn toggle_routine(&self, id: &str, enabled: bool) -> Result<Option<Routine>> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE routines SET enabled = ?2 WHERE id = ?1",
+                params![id, if enabled { 1 } else { 0 }],
+            )?;
+        }
+        self.get_routine(id)
+    }
+
+    pub fn get_routine(&self, id: &str) -> Result<Option<Routine>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            let en: i64 = r.get(6)?;
+            Ok(Routine {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                schedule_label: r.get(3)?,
+                interval_seconds: r.get(4)?,
+                prompt: r.get(5)?,
+                enabled: en != 0,
+                last_run_at: r.get(7)?,
+                next_run_at: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn mark_routine_ran(&self, id: &str, interval_seconds: i64) -> Result<Option<Routine>> {
+        let now = Utc::now();
+        let next = (now + Duration::seconds(interval_seconds.max(60))).to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE routines SET last_run_at = ?2, next_run_at = ?3 WHERE id = ?1",
+                params![id, now.to_rfc3339(), next],
+            )?;
+        }
+        self.get_routine(id)
+    }
+
+    pub fn due_routines(&self) -> Result<Vec<Routine>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at
+             FROM routines WHERE enabled = 1 AND next_run_at <= ?1",
+        )?;
+        let rows = stmt.query_map([now], |r| {
+            let en: i64 = r.get(6)?;
+            Ok(Routine {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                schedule_label: r.get(3)?,
+                interval_seconds: r.get(4)?,
+                prompt: r.get(5)?,
+                enabled: en != 0,
+                last_run_at: r.get(7)?,
+                next_run_at: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, subtitle, bucket, created_at, updated_at FROM tasks ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TaskItem {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                subtitle: r.get(3)?,
+                bucket: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_task(&self, agent_id: &str, title: &str, subtitle: &str, bucket: &str) -> Result<TaskItem> {
+        let now = Utc::now().to_rfc3339();
+        let task = TaskItem {
+            id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.to_string(),
+            title: title.to_string(),
+            subtitle: subtitle.to_string(),
+            bucket: bucket.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, agent_id, title, subtitle, bucket, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task.id, task.agent_id, task.title, task.subtitle, task.bucket, task.created_at, task.updated_at],
+        )?;
+        Ok(task)
+    }
+
+    pub fn resolve_task(&self, id: &str, bucket: &str) -> Result<Option<TaskItem>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tasks SET bucket = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, bucket, now],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, subtitle, bucket, created_at, updated_at FROM tasks WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok(TaskItem {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                subtitle: r.get(3)?,
+                bucket: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn list_approvals(&self) -> Result<Vec<ApprovalRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, description, action_kind, payload, status, created_at, resolved_at FROM approvals ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let payload_str: String = r.get(5)?;
+            Ok(ApprovalRequest {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                action_kind: r.get(4)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                status: r.get(6)?,
+                created_at: r.get(7)?,
+                resolved_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn resolve_approval(&self, id: &str, status: &str) -> Result<Option<ApprovalRequest>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE approvals SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![id, status, now],
+        )?;
+        // Also update embedded card payload in messages so inline UI reflects the decision
+        let mut stmt = conn.prepare(
+            "SELECT id, card_payload FROM messages WHERE card_type = 'approval' AND card_payload LIKE ?1",
+        )?;
+        let like_pattern = format!("%\"approvalId\":\"{}\"%", id);
+        let msg_rows: Vec<(String, String)> = stmt
+            .query_map([like_pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        for (msg_id, payload_str) in msg_rows {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_str) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("status".to_string(), serde_json::Value::String(status.to_string()));
+                }
+                conn.execute(
+                    "UPDATE messages SET card_payload = ?2 WHERE id = ?1",
+                    params![msg_id, val.to_string()],
+                )?;
+            }
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, description, action_kind, payload, status, created_at, resolved_at FROM approvals WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            let payload_str: String = r.get(5)?;
+            Ok(ApprovalRequest {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                action_kind: r.get(4)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                status: r.get(6)?,
+                created_at: r.get(7)?,
+                resolved_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn list_connectors(&self) -> Result<Vec<Connector>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, description, connected, scope FROM connectors ORDER BY connected DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let c: i64 = r.get(4)?;
+            Ok(Connector {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                category: r.get(2)?,
+                description: r.get(3)?,
+                connected: c != 0,
+                scope: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn toggle_connector(&self, id: &str, connected: bool) -> Result<Option<Connector>> {
+        let scope = if connected { "local-scoped" } else { "disconnected" };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE connectors SET connected = ?2, scope = ?3 WHERE id = ?1",
+            params![id, if connected { 1 } else { 0 }, scope],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, description, connected, scope FROM connectors WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            let c: i64 = r.get(4)?;
+            Ok(Connector {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                category: r.get(2)?,
+                description: r.get(3)?,
+                connected: c != 0,
+                scope: r.get(5)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn add_audit(&self, agent_id: Option<&str>, event_type: &str, summary: &str, details: Option<&str>) -> Result<AuditLog> {
+        let log = AuditLog {
+            id: Uuid::new_v4().to_string(),
+            agent_id: agent_id.map(|s| s.to_string()),
+            event_type: event_type.to_string(),
+            summary: summary.to_string(),
+            details: details.map(|s| s.to_string()),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audit_logs (id, agent_id, event_type, summary, details, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![log.id, log.agent_id, log.event_type, log.summary, log.details, log.created_at],
+        )?;
+        Ok(log)
+    }
+
+    pub fn list_audit_logs(&self, limit: i64) -> Result<Vec<AuditLog>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, event_type, summary, details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(AuditLog {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                event_type: r.get(2)?,
+                summary: r.get(3)?,
+                details: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+}

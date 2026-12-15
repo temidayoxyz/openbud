@@ -1,0 +1,7 @@
+target/
+node_modules/
+web/dist/
+.openbud/
+*.db
+*.db-wal
+*.db-shm
