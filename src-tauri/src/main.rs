@@ -16,10 +16,16 @@ fn main() {
 
     tauri::Builder::default()
         .setup(|app| {
-            let app_data = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from(".openbud"));
+            // Same data home as the web binary (OPENBUD_DATA_DIR or
+            // ./.openbud): the desktop app must never silently fork the
+            // user's database/memory into a second, confusing location.
+            let app_data = std::env::var("OPENBUD_DATA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(".openbud")
+                });
             let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
             let (addr, engine) = tauri::async_runtime::block_on(async move {
