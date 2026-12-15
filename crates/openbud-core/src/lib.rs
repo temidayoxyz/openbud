@@ -6,7 +6,7 @@ pub mod scheduler;
 
 use anyhow::{anyhow, Result};
 use db::Database;
-use memory::MemoryStore;
+use memory::{MemoryStore, MEMORY_CONTEXT_BUDGET_CHARS};
 use models::*;
 use opencode::{OpenCodeClient, OpenCodeEvent};
 use std::collections::{BTreeMap, HashMap};
@@ -209,10 +209,10 @@ impl OpenBudEngine {
         }
 
         // Compose context with system prompt + file-backed memory
-        let memory_context = self.memory.context_snippet();
-        let full_prompt = format!(
-            "{}\n\n[Persistent Memory Context]\n{}\n\n[User Message]\n{}",
-            agent.system_prompt, memory_context, req.content
+        let full_prompt = self.compose_prompt(
+            &agent,
+            &req.content,
+            &format!("[User Message]\n{}", req.content),
         );
 
         // Durable run: the turn executes asynchronously (streaming events,
@@ -228,6 +228,40 @@ impl OpenBudEngine {
         let _ = self.events.send(ServerEvent::RunUpdated(run.clone()));
         self.spawn_run(run.id, full_prompt, RunJob::Chat).await;
         Ok(user_msg)
+    }
+
+    /// Prompt composition shared by chat and routines: system prompt +
+    /// ranked/bounded scoped memory + active goals + the task block.
+    /// Scheduled work gets the same intelligence as conversation.
+    fn compose_prompt(&self, agent: &Agent, query: &str, task_block: &str) -> String {
+        let memory_context = self
+            .memory
+            .context_for(&agent.id, query, MEMORY_CONTEXT_BUDGET_CHARS);
+        let goals_block = match self.db.list_goals(Some(&agent.id)) {
+            Ok(goals) => {
+                let active: Vec<String> = goals
+                    .iter()
+                    .filter(|g| g.status == "active")
+                    .take(10)
+                    .map(|g| {
+                        format!(
+                            "- {} — {} (progress {}%)",
+                            g.title, g.target_metric, g.progress
+                        )
+                    })
+                    .collect();
+                if active.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n## Active Goals\n{}", active.join("\n"))
+                }
+            }
+            Err(_) => String::new(),
+        };
+        format!(
+            "{}\n\n{}\n{}\n\n{}",
+            agent.system_prompt, memory_context, goals_block, task_block
+        )
     }
 
     async fn agent_lock(&self, agent_id: &str) -> Arc<Mutex<()>> {
@@ -455,15 +489,53 @@ impl OpenBudEngine {
             serde_json::json!({ "phase": "prompted", "sessionId": session_id }),
         );
 
+        let text = self
+            .collect_turn_text(
+                &client,
+                &session_id,
+                &mut events,
+                Some(run),
+                agent,
+                &workspace_key,
+                cancel,
+                Instant::now() + Duration::from_secs(7200),
+            )
+            .await?;
+        Ok((text, Some(session_id)))
+    }
+
+    /// Consume one session's event stream until a terminal execution event,
+    /// assembling streamed text. With `run = Some(..)` permission requests
+    /// pause for user decisions and every step is recorded on the run; with
+    /// `run = None` (internal ephemeral work such as memory consolidation)
+    /// a permission request aborts instead of being silently granted.
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_turn_text(
+        &self,
+        client: &Arc<OpenCodeClient>,
+        session_id: &str,
+        events: &mut tokio::sync::mpsc::Receiver<OpenCodeEvent>,
+        run: Option<&Run>,
+        agent: &Agent,
+        workspace_key: &str,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<String> {
+        macro_rules! record {
+            ($kind:expr, $payload:expr) => {
+                if let Some(r) = run {
+                    self.record_run_event(&r.id, $kind, $payload);
+                }
+            };
+        }
         let mut text_by_ordinal: BTreeMap<i64, String> = BTreeMap::new();
-        let deadline = Instant::now() + Duration::from_secs(7200);
         loop {
             if cancel.load(Ordering::SeqCst) {
-                client.interrupt(&session_id).await;
+                client.interrupt(session_id).await;
                 return Err(anyhow!("Run cancelled by user"));
             }
             if Instant::now() > deadline {
-                client.interrupt(&session_id).await;
+                client.interrupt(session_id).await;
                 return Err(anyhow!(
                     "Run exceeded the 2-hour execution ceiling and was interrupted"
                 ));
@@ -489,18 +561,27 @@ impl OpenBudEngine {
                         continue;
                     }
                 }
-                self.handle_permission_event(
-                    &TurnContext {
-                        client: &client,
-                        workspace_key: &workspace_key,
-                        session_id: &session_id,
-                    },
-                    run,
-                    agent,
-                    &ev,
-                    cancel,
-                )
-                .await?;
+                match run {
+                    Some(run) => {
+                        self.handle_permission_event(
+                            &TurnContext {
+                                client,
+                                workspace_key,
+                                session_id,
+                            },
+                            run,
+                            agent,
+                            &ev,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    None => {
+                        return Err(anyhow!(
+                            "OpenCode asked for permission during internal consolidation; aborted rather than granting it"
+                        ));
+                    }
+                }
                 continue;
             }
 
@@ -515,10 +596,9 @@ impl OpenBudEngine {
                     let ordinal = ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
                     let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                     text_by_ordinal.entry(ordinal).or_default().push_str(delta);
-                    self.record_run_event(
-                        &run.id,
+                    record!(
                         "text",
-                        serde_json::json!({ "delta": delta, "ordinal": ordinal }),
+                        serde_json::json!({ "delta": delta, "ordinal": ordinal })
                     );
                 }
                 "session.text.ended" => {
@@ -529,11 +609,7 @@ impl OpenBudEngine {
                 }
                 "session.reasoning.delta" | "session.thinking.delta" => {
                     let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                    self.record_run_event(
-                        &run.id,
-                        "reasoning",
-                        serde_json::json!({ "delta": delta }),
-                    );
+                    record!("reasoning", serde_json::json!({ "delta": delta }));
                 }
                 "session.execution.succeeded" => {
                     let text = text_by_ordinal
@@ -544,7 +620,7 @@ impl OpenBudEngine {
                     if text.trim().is_empty() {
                         return Err(anyhow!("OpenCode completed without producing any text"));
                     }
-                    return Ok((text, Some(session_id)));
+                    return Ok(text);
                 }
                 "session.execution.failed"
                 | "session.error"
@@ -560,11 +636,11 @@ impl OpenBudEngine {
                     return Err(anyhow!("{msg}"));
                 }
                 "session.step.ended" => {
-                    self.record_run_event(&run.id, "step", trunc_payload(&ev.data));
+                    record!("step", trunc_payload(&ev.data));
                 }
                 _ => {
                     if et.contains("tool") || et.starts_with("session.") {
-                        self.record_run_event(&run.id, et, trunc_payload(&ev.data));
+                        record!(et, trunc_payload(&ev.data));
                     }
                 }
             }
@@ -779,6 +855,23 @@ impl OpenBudEngine {
                     Some(&truncate_preview(&run.prompt_preview)),
                 ) {
                     let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                }
+                // Background consolidation once enough new user turns have
+                // accumulated since this agent's last dreaming pass.
+                if let Some(since) = self.memory.file_updated_at(Some(&agent.id), "learnings.md") {
+                    if let Ok(n) = self.db.count_user_messages_since(&agent.id, &since) {
+                        if n >= 6 {
+                            let engine = self.clone();
+                            let agent_id = agent.id.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = engine.trigger_dream(&agent_id).await {
+                                    tracing::warn!(
+                                        "Background dreaming for {agent_id} failed: {e}"
+                                    );
+                                }
+                            });
+                        }
+                    }
                 }
             }
             RunJob::Routine { routine_id } => {
@@ -1012,9 +1105,10 @@ impl OpenBudEngine {
             .get_agent(&routine.agent_id)?
             .ok_or_else(|| anyhow!("Agent not found for routine"))?;
 
-        let prompt = format!(
-            "{}\n\n[Scheduled Routine: {}]\n{}",
-            agent.system_prompt, routine.title, routine.prompt
+        let prompt = self.compose_prompt(
+            &agent,
+            &routine.prompt,
+            &format!("[Scheduled Routine: {}]\n{}", routine.title, routine.prompt),
         );
         // Durable run, same execution path as chat. The schedule advances
         // when the run finishes (see finishers), never on enqueue.
@@ -1103,14 +1197,101 @@ impl OpenBudEngine {
         Ok(req)
     }
 
-    pub async fn trigger_dream(&self) -> Result<MemoryFile> {
-        let recent = self.db.recent_messages_all(20)?;
-        let file = self.memory.dream(&recent)?;
+    /// Model-backed memory consolidation ("dreaming") for one agent:
+    /// distills recent conversation into durable learnings via an ephemeral
+    /// OpenCode session, deduplicating against existing learnings and
+    /// flagging contradictions. Fails truthfully when OpenCode is down.
+    pub async fn trigger_dream(&self, agent_id: &str) -> Result<MemoryFile> {
+        let agent = self
+            .db
+            .get_agent(agent_id)?
+            .ok_or_else(|| anyhow!("Agent not found: {agent_id}"))?;
+        let recent = self.db.recent_messages_for_agent(agent_id, 30)?;
+        if recent.is_empty() {
+            return Err(anyhow!(
+                "No conversations yet for {} — nothing to consolidate",
+                agent.name
+            ));
+        }
+        let existing = self.memory.read_file(Some(agent_id), "learnings.md");
+        // Newest-first transcript, capped (~12k chars), presented oldest-first.
+        let mut transcript = String::new();
+        let mut budget = 12_000usize;
+        for m in recent.iter() {
+            let line = format!(
+                "[{}] {}: {}\n",
+                m.created_at,
+                m.role,
+                m.content.chars().take(400).collect::<String>()
+            );
+            if line.len() > budget {
+                break;
+            }
+            budget -= line.len();
+            transcript.push_str(&line);
+        }
+        let prompt = format!(
+            "{}\n\nYou are consolidating long-term memory for the companion \"{}\".\n\n## Existing learnings.md\n{}\n\n## Recent conversation (newest first)\n{}\n\n## Task\nWrite ONLY the new consolidated memory section in Markdown (max 40 lines, no code fences, no preamble): durable facts, preferences, projects, goals and lessons worth remembering across sessions. Deduplicate against the existing learnings. If recent conversation contradicts existing learnings, include a line starting with \"> CONFLICT:\" describing both sides.",
+            agent.system_prompt,
+            agent.name,
+            if existing.trim().is_empty() {
+                "(empty)"
+            } else {
+                existing.trim()
+            },
+            transcript
+        );
+
+        let workspace_key = self.resolve_workspace(&agent).await;
+        let (client, port) = self.client_for_workspace(&workspace_key).await;
+        let (connected, err) = client.ensure_running(port, &workspace_key).await;
+        if !connected {
+            return Err(anyhow!(
+                "OpenCode runtime unreachable at {}: {}. Memory consolidation was NOT run.",
+                client.base_url(),
+                err.unwrap_or_else(|| "no error detail".to_string())
+            ));
+        }
+        let session_id = client
+            .create_session(&workspace_key)
+            .await
+            .map_err(|e| anyhow!("Failed to create consolidation session: {e}"))?;
+        let outcome = async {
+            let mut events = client
+                .events_stream()
+                .await
+                .map_err(|e| anyhow!("Failed to subscribe to OpenCode events: {e}"))?;
+            client
+                .prompt_async(&session_id, &prompt)
+                .await
+                .map_err(|e| anyhow!("Consolidation prompt failed: {e}"))?;
+            let never = Arc::new(AtomicBool::new(false));
+            self.collect_turn_text(
+                &client,
+                &session_id,
+                &mut events,
+                None,
+                &agent,
+                &workspace_key,
+                &never,
+                Instant::now() + Duration::from_secs(180),
+            )
+            .await
+        }
+        .await;
+        client.delete_session(&session_id).await;
+        let text = outcome?;
+
+        let heading = format!(
+            "Dreaming Pass ({})",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M UTC")
+        );
+        let file = self.memory.append_learnings(agent_id, &heading, &text)?;
         let audit = self.db.add_audit(
-            None,
+            Some(agent_id),
             "memory_dream",
-            "Completed background memory dreaming consolidation",
-            Some("Updated learnings.md"),
+            &format!("Completed memory dreaming consolidation for {}", agent.name),
+            Some("Updated agents/<id>/learnings.md"),
         )?;
         let _ = self.events.send(ServerEvent::AuditLogged(audit));
         Ok(file)
@@ -1170,7 +1351,8 @@ mod tests {
         let files = engine.memory.list().unwrap();
         assert_eq!(files.len(), 4);
 
-        let dreamed = engine.trigger_dream().await.unwrap();
-        assert!(dreamed.content.contains("Dreaming Pass"));
+        // Dreaming requires a reachable OpenCode; with spawn disabled on a
+        // dead port it must fail truthfully rather than fabricate learnings.
+        assert!(engine.trigger_dream("chief-of-staff").await.is_err());
     }
 }

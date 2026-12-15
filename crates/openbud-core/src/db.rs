@@ -602,6 +602,38 @@ impl Database {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn recent_messages_for_agent(&self, agent_id: &str, limit: i64) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, role, content, card_type, card_payload, created_at
+             FROM messages WHERE agent_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![agent_id, limit], |r| {
+            let payload_str: Option<String> = r.get(5)?;
+            let card_payload = payload_str.and_then(|s| serde_json::from_str(&s).ok());
+            Ok(Message {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                card_type: r.get(4)?,
+                card_payload,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn count_user_messages_since(&self, agent_id: &str, since: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE agent_id = ?1 AND role = 'user' AND created_at > ?2",
+            params![agent_id, since],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
     pub fn recent_messages_all(&self, limit: i64) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

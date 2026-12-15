@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 enum Mode {
     PermissionFlow,
     FailExecution,
+    DreamFlow,
 }
 
 #[derive(Clone)]
@@ -120,6 +121,20 @@ async fn emit_sequence(state: FakeState) {
                 &state,
                 "session.execution.failed",
                 json!({ "sessionID": sid, "error": { "message": "boom: upstream exploded" } }),
+            )
+            .await;
+        }
+        Mode::DreamFlow => {
+            send_event(
+                &state,
+                "session.text.delta",
+                json!({ "sessionID": sid, "ordinal": 0, "delta": "- Prefers concise, direct answers\n- Building OpenBud persistent memory" }),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.execution.succeeded",
+                json!({ "sessionID": sid }),
             )
             .await;
         }
@@ -430,4 +445,57 @@ async fn execution_failure_is_truthful() {
     );
     let agent = engine.db.get_agent("chief-of-staff").unwrap().unwrap();
     assert_eq!(agent.status, "idle");
+}
+
+#[tokio::test]
+async fn dreaming_consolidates_into_agent_scope() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, _fake) = start_fake(Mode::DreamFlow).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+    engine
+        .db
+        .add_message(
+            "chief-of-staff",
+            "user",
+            "I prefer concise answers and I am building OpenBud memory.",
+            None,
+            None,
+        )
+        .unwrap();
+    engine
+        .db
+        .add_message(
+            "chief-of-staff",
+            "assistant",
+            "Noted — concise it is.",
+            None,
+            None,
+        )
+        .unwrap();
+
+    let file = engine.trigger_dream("chief-of-staff").await.unwrap();
+    assert_eq!(file.scope, "agent");
+    assert_eq!(file.agent_id.as_deref(), Some("chief-of-staff"));
+    assert!(
+        file.content.contains("Prefers concise"),
+        "learnings should contain consolidated fact: {}",
+        file.content
+    );
+
+    let agent_files = engine.memory.list_for(Some("chief-of-staff")).unwrap();
+    assert!(agent_files
+        .iter()
+        .any(|f| f.name == "learnings.md" && f.content.contains("Prefers concise")));
+    let user_files = engine.memory.list_for(None).unwrap();
+    assert!(
+        user_files
+            .iter()
+            .all(|f| !f.content.contains("Prefers concise")),
+        "shared user scope must stay untouched by agent dreaming"
+    );
+
+    let audit = engine.db.list_audit_logs(10).unwrap();
+    assert!(audit.iter().any(|a| a.event_type == "memory_dream"));
 }

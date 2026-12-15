@@ -150,6 +150,9 @@ pub struct MemoryFile {
     pub name: String,
     pub content: String,
     pub updated_at: String,
+    /// "user" (shared) or "agent" (scoped to one companion).
+    pub scope: String,
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

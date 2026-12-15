@@ -60,8 +60,19 @@ struct TaskBucketBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WriteMemoryBody {
     content: String,
+    /// "agent" writes to the per-agent scope (requires agent_id);
+    /// omitted/"user" writes the shared scope.
+    scope: Option<String>,
+    agent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DreamBody {
+    agent_id: Option<String>,
 }
 
 pub async fn start_server(
@@ -257,13 +268,26 @@ async fn set_kill_switch(
 
 async fn trigger_dream(
     State(state): State<AppState>,
+    body: Option<Json<DreamBody>>,
 ) -> Result<Json<MemoryFile>, (StatusCode, String)> {
+    let agent_id = body
+        .and_then(|b| b.0.agent_id)
+        .or_else(|| {
+            state
+                .engine
+                .db
+                .list_agents()
+                .ok()
+                .and_then(|a| a.into_iter().next())
+                .map(|a| a.id)
+        })
+        .ok_or((StatusCode::NOT_FOUND, "No agent to dream for".to_string()))?;
     state
         .engine
-        .trigger_dream()
+        .trigger_dream(&agent_id)
         .await
         .map(Json)
-        .map_err(internal_err)
+        .map_err(upstream_err)
 }
 
 async fn sse_events(
@@ -496,8 +520,14 @@ async fn toggle_connector(
 
 async fn list_memory(
     State(state): State<AppState>,
+    Query(q): Query<AgentFilter>,
 ) -> Result<Json<Vec<MemoryFile>>, (StatusCode, String)> {
-    state.engine.memory.list().map(Json).map_err(internal_err)
+    state
+        .engine
+        .memory
+        .list_for(q.agent_id.as_deref())
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn write_memory(
@@ -505,10 +535,22 @@ async fn write_memory(
     Path(name): Path<String>,
     Json(body): Json<WriteMemoryBody>,
 ) -> Result<Json<MemoryFile>, (StatusCode, String)> {
+    let agent_scope: Option<&str> = match body.scope.as_deref() {
+        Some("agent") => match body.agent_id.as_deref() {
+            Some(id) => Some(id),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "agentId is required for agent-scoped memory".to_string(),
+                ));
+            }
+        },
+        _ => None,
+    };
     state
         .engine
         .memory
-        .write(&name, &body.content)
+        .write(&name, &body.content, agent_scope)
         .map(Json)
         .map_err(internal_err)
 }
