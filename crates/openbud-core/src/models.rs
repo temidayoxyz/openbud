@@ -84,6 +84,13 @@ pub struct Routine {
     pub last_run_at: Option<String>,
     pub next_run_at: String,
     pub created_at: String,
+    /// "interval" (every interval_seconds) or "daily" (at schedule_time in timezone).
+    pub schedule_kind: String,
+    pub schedule_time: Option<String>,
+    pub timezone: Option<String>,
+    /// Consecutive failure count (drives retry backoff; resets on success).
+    pub attempts: i64,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +101,16 @@ pub struct CreateRoutineRequest {
     pub schedule_label: String,
     pub interval_seconds: i64,
     pub prompt: String,
+    pub schedule_kind: Option<String>,
+    pub schedule_time: Option<String>,
+    pub timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateGoalProgressRequest {
+    pub progress: i64,
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

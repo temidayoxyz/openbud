@@ -125,6 +125,8 @@ pub fn build_router(state: AppState) -> Router {
             get(list_messages).post(send_message),
         )
         .route("/goals", get(list_goals).post(create_goal))
+        .route("/goals/{id}/progress", post(update_goal_progress))
+        .route("/triggers/{id}/fire", post(fire_trigger))
         .route("/routines", get(list_routines).post(create_routine))
         .route("/routines/{id}/toggle", post(toggle_routine))
         .route("/routines/{id}/run", post(run_routine_now))
@@ -603,6 +605,48 @@ fn guess_mime(path: &str) -> &'static str {
     } else {
         "application/octet-stream"
     }
+}
+
+async fn update_goal_progress(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateGoalProgressRequest>,
+) -> Result<Json<Option<Goal>>, (StatusCode, String)> {
+    let goal = state
+        .engine
+        .db
+        .update_goal_progress(&id, body.progress, body.status.as_deref())
+        .map_err(internal_err)?;
+    if let Some(ref g) = goal {
+        if let Ok(audit) = state.engine.db.add_audit(
+            Some(&g.agent_id),
+            "goal_progress",
+            &format!("Goal '{}' progress set to {}%", g.title, g.progress),
+            None,
+        ) {
+            let _ = state.engine.events.send(ServerEvent::AuditLogged(audit));
+        }
+    }
+    Ok(Json(goal))
+}
+
+async fn fire_trigger(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Routine>, (StatusCode, String)> {
+    state
+        .engine
+        .fire_routine_trigger(&id)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("already has an active run") {
+                (StatusCode::CONFLICT, msg)
+            } else {
+                upstream_err(e)
+            }
+        })
 }
 
 async fn list_runs(

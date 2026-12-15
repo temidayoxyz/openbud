@@ -711,6 +711,42 @@ impl Database {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn get_goal(&self, id: &str) -> Result<Option<Goal>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, title, target_metric, status, progress, created_at FROM goals WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok(Goal {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                title: r.get(2)?,
+                target_metric: r.get(3)?,
+                status: r.get(4)?,
+                progress: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn update_goal_progress(
+        &self,
+        id: &str,
+        progress: i64,
+        status: Option<&str>,
+    ) -> Result<Option<Goal>> {
+        let clamped = progress.clamp(0, 100);
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE goals SET progress = ?2, status = COALESCE(?3, status) WHERE id = ?1",
+                params![id, clamped, status],
+            )?;
+        }
+        self.get_goal(id)
+    }
+
     pub fn create_goal(&self, req: CreateGoalRequest) -> Result<Goal> {
         let now = Utc::now().to_rfc3339();
         let goal = Goal {
@@ -742,54 +778,65 @@ impl Database {
     pub fn list_routines(&self, agent_id: Option<&str>) -> Result<Vec<Routine>> {
         let conn = self.conn.lock().unwrap();
         let query = if agent_id.is_some() {
-            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines WHERE agent_id = ?1 ORDER BY created_at ASC"
+            format!("SELECT {ROUTINE_COLUMNS} FROM routines WHERE agent_id = ?1 ORDER BY created_at ASC")
         } else {
-            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines ORDER BY created_at ASC"
+            format!("SELECT {ROUTINE_COLUMNS} FROM routines ORDER BY created_at ASC")
         };
-        let mut stmt = conn.prepare(query)?;
-        let map_row = |r: &rusqlite::Row| {
-            let en: i64 = r.get(6)?;
-            Ok(Routine {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                title: r.get(2)?,
-                schedule_label: r.get(3)?,
-                interval_seconds: r.get(4)?,
-                prompt: r.get(5)?,
-                enabled: en != 0,
-                last_run_at: r.get(7)?,
-                next_run_at: r.get(8)?,
-                created_at: r.get(9)?,
-            })
-        };
+        let mut stmt = conn.prepare(&query)?;
         let rows = if let Some(id) = agent_id {
-            stmt.query_map([id], map_row)?
+            stmt.query_map([id], routine_from_row)?
         } else {
-            stmt.query_map([], map_row)?
+            stmt.query_map([], routine_from_row)?
         };
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn create_routine(&self, req: CreateRoutineRequest) -> Result<Routine> {
         let now = Utc::now();
-        let next_run = (now + Duration::seconds(req.interval_seconds.max(60))).to_rfc3339();
+        let kind = req
+            .schedule_kind
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or_else(|| "interval".to_string());
+        let interval = req.interval_seconds.max(60);
+        let next = crate::scheduler::compute_next_run(
+            &kind,
+            interval,
+            req.schedule_time.as_deref(),
+            req.timezone.as_deref(),
+            now,
+        );
+        let label = if req.schedule_label.trim().is_empty() && kind == "daily" {
+            format!(
+                "Daily at {} ({})",
+                req.schedule_time.as_deref().unwrap_or("08:00"),
+                req.timezone.as_deref().unwrap_or("UTC")
+            )
+        } else {
+            req.schedule_label
+        };
         let routine = Routine {
             id: Uuid::new_v4().to_string(),
             agent_id: req.agent_id,
             title: req.title,
-            schedule_label: req.schedule_label,
-            interval_seconds: req.interval_seconds.max(60),
+            schedule_label: label,
+            interval_seconds: interval,
             prompt: req.prompt,
             enabled: true,
             last_run_at: None,
-            next_run_at: next_run,
+            next_run_at: next.to_rfc3339(),
             created_at: now.to_rfc3339(),
+            schedule_kind: kind,
+            schedule_time: req.schedule_time,
+            timezone: req.timezone,
+            attempts: 0,
+            last_error: None,
         };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO routines (id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, NULL, ?7, ?8)",
-            params![routine.id, routine.agent_id, routine.title, routine.schedule_label, routine.interval_seconds, routine.prompt, routine.next_run_at, routine.created_at],
+            "INSERT INTO routines (id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at, schedule_kind, schedule_time, timezone, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![routine.id, routine.agent_id, routine.title, routine.schedule_label, routine.interval_seconds, routine.prompt, routine.next_run_at, routine.created_at, routine.schedule_kind, routine.schedule_time, routine.timezone, routine.attempts, routine.last_error],
         )?;
         Ok(routine)
     }
@@ -807,62 +854,50 @@ impl Database {
 
     pub fn get_routine(&self, id: &str) -> Result<Option<Routine>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at FROM routines WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query_map([id], |r| {
-            let en: i64 = r.get(6)?;
-            Ok(Routine {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                title: r.get(2)?,
-                schedule_label: r.get(3)?,
-                interval_seconds: r.get(4)?,
-                prompt: r.get(5)?,
-                enabled: en != 0,
-                last_run_at: r.get(7)?,
-                next_run_at: r.get(8)?,
-                created_at: r.get(9)?,
-            })
-        })?;
+        let sql = format!("SELECT {ROUTINE_COLUMNS} FROM routines WHERE id = ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map([id], routine_from_row)?;
         Ok(rows.next().transpose()?)
     }
 
-    pub fn mark_routine_ran(&self, id: &str, interval_seconds: i64) -> Result<Option<Routine>> {
-        let now = Utc::now();
-        let next = (now + Duration::seconds(interval_seconds.max(60))).to_rfc3339();
+    /// Persist the next scheduled instant plus retry state after a run
+    /// finishes (success, failure, or cancellation — engine decides values).
+    pub fn set_routine_schedule(
+        &self,
+        id: &str,
+        next_run_at: &str,
+        attempts: i64,
+        last_error: Option<&str>,
+    ) -> Result<Option<Routine>> {
+        let now = Utc::now().to_rfc3339();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "UPDATE routines SET last_run_at = ?2, next_run_at = ?3 WHERE id = ?1",
-                params![id, now.to_rfc3339(), next],
+                "UPDATE routines SET last_run_at = ?2, next_run_at = ?3, attempts = ?4, last_error = ?5 WHERE id = ?1",
+                params![id, now, next_run_at, attempts, last_error],
             )?;
         }
         self.get_routine(id)
     }
 
+    pub fn has_active_routine_run(&self, routine_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE routine_id = ?1 AND status IN ('queued', 'running', 'waiting_approval')",
+            [routine_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn due_routines(&self) -> Result<Vec<Routine>> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at
-             FROM routines WHERE enabled = 1 AND next_run_at <= ?1",
-        )?;
-        let rows = stmt.query_map([now], |r| {
-            let en: i64 = r.get(6)?;
-            Ok(Routine {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                title: r.get(2)?,
-                schedule_label: r.get(3)?,
-                interval_seconds: r.get(4)?,
-                prompt: r.get(5)?,
-                enabled: en != 0,
-                last_run_at: r.get(7)?,
-                next_run_at: r.get(8)?,
-                created_at: r.get(9)?,
-            })
-        })?;
+        let sql = format!(
+            "SELECT {ROUTINE_COLUMNS} FROM routines WHERE enabled = 1 AND next_run_at <= ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([now], routine_from_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -1384,6 +1419,29 @@ impl Database {
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
+}
+
+const ROUTINE_COLUMNS: &str = "id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at, schedule_kind, schedule_time, timezone, attempts, last_error";
+
+fn routine_from_row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
+    let en: i64 = r.get(6)?;
+    Ok(Routine {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        title: r.get(2)?,
+        schedule_label: r.get(3)?,
+        interval_seconds: r.get(4)?,
+        prompt: r.get(5)?,
+        enabled: en != 0,
+        last_run_at: r.get(7)?,
+        next_run_at: r.get(8)?,
+        created_at: r.get(9)?,
+        schedule_kind: r.get(10)?,
+        schedule_time: r.get(11)?,
+        timezone: r.get(12)?,
+        attempts: r.get(13)?,
+        last_error: r.get(14)?,
+    })
 }
 
 const RUN_COLUMNS: &str = "id, agent_id, kind, status, title, routine_id, opencode_session_id, prompt_preview, result_preview, error, created_at, started_at, finished_at";

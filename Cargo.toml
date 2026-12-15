@@ -16,6 +16,7 @@ authors = ["OpenBud Contributors"]
 anyhow = "1.0"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

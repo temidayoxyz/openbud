@@ -5,6 +5,7 @@ pub mod opencode;
 pub mod scheduler;
 
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use db::Database;
 use memory::{MemoryStore, MEMORY_CONTEXT_BUDGET_CHARS};
 use models::*;
@@ -807,13 +808,102 @@ impl OpenBudEngine {
         Ok(())
     }
 
-    fn advance_routine(&self, routine_id: &str) {
-        if let Ok(Some(routine)) = self.db.get_routine(routine_id) {
-            if let Ok(Some(updated)) = self
-                .db
-                .mark_routine_ran(routine_id, routine.interval_seconds)
-            {
-                let _ = self.events.send(ServerEvent::RoutineUpdated(updated));
+    /// Advance a routine's schedule after a finished run.
+    /// - Success/cancelled: next slot from the schedule, attempts reset.
+    /// - Failure: retry with exponential backoff up to 3 attempts, then
+    ///   skip to the next scheduled slot (error retained for visibility).
+    /// - Triggered runs never perturb the schedule.
+    fn advance_routine(&self, routine_id: &str, outcome: RoutineOutcome, trigger: bool) {
+        let Some(routine) = self.db.get_routine(routine_id).ok().flatten() else {
+            return;
+        };
+        let now = Utc::now();
+        let next_slot = crate::scheduler::compute_next_run(
+            &routine.schedule_kind,
+            routine.interval_seconds,
+            routine.schedule_time.as_deref(),
+            routine.timezone.as_deref(),
+            now,
+        );
+        if trigger {
+            match outcome {
+                RoutineOutcome::Success => {
+                    let _ = self.db.set_routine_schedule(
+                        routine_id,
+                        &routine.next_run_at.clone(),
+                        0,
+                        None,
+                    );
+                }
+                RoutineOutcome::Failed(e) => {
+                    let _ = self.db.set_routine_schedule(
+                        routine_id,
+                        &routine.next_run_at.clone(),
+                        routine.attempts,
+                        Some(e),
+                    );
+                }
+                RoutineOutcome::Cancelled => {}
+            }
+            return;
+        }
+        let (next, attempts, last_error) = match outcome {
+            RoutineOutcome::Success | RoutineOutcome::Cancelled => (next_slot, 0, None),
+            RoutineOutcome::Failed(e) => {
+                let attempts = routine.attempts + 1;
+                if attempts < 3 {
+                    (
+                        now + chrono::Duration::seconds(crate::scheduler::backoff_seconds(
+                            attempts,
+                        )),
+                        attempts,
+                        Some(e.to_string()),
+                    )
+                } else {
+                    (next_slot, 0, Some(e.to_string()))
+                }
+            }
+        };
+        if let Ok(Some(updated)) = self.db.set_routine_schedule(
+            routine_id,
+            &next.to_rfc3339(),
+            attempts,
+            last_error.as_deref(),
+        ) {
+            let _ = self.events.send(ServerEvent::RoutineUpdated(updated));
+        }
+    }
+
+    /// Bounded, deterministic goal-progress extraction: if a successful
+    /// routine's reply reports "<goal title> … NN%" on a line, record that
+    /// progress (audited). No fragile NLP — the convention is explicit.
+    fn scan_goal_progress(&self, agent: &Agent, text: &str) {
+        let Ok(goals) = self.db.list_goals(Some(&agent.id)) else {
+            return;
+        };
+        for goal in goals.iter().filter(|g| g.status == "active") {
+            for line in text.lines() {
+                if !line.to_lowercase().contains(&goal.title.to_lowercase()) {
+                    continue;
+                }
+                if let Some(pct) = parse_percent(line) {
+                    if pct != goal.progress {
+                        if let Ok(Some(_)) = self.db.update_goal_progress(&goal.id, pct, None) {
+                            if let Ok(audit) = self.db.add_audit(
+                                Some(&agent.id),
+                                "goal_progress",
+                                &format!(
+                                    "Goal '{}' progress updated to {}% (reported by routine)",
+                                    goal.title, pct
+                                ),
+                                None,
+                            ) {
+                                let _ = self.events.send(ServerEvent::AuditLogged(audit));
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
     }
@@ -828,7 +918,10 @@ impl OpenBudEngine {
     ) {
         let (card_type, card) = match job {
             RunJob::Chat => (None, None),
-            RunJob::Routine { routine_id } => {
+            RunJob::Routine {
+                routine_id,
+                trigger: _,
+            } => {
                 let routine = self.db.get_routine(routine_id).ok().flatten();
                 (
                     Some("routine"),
@@ -874,7 +967,10 @@ impl OpenBudEngine {
                     }
                 }
             }
-            RunJob::Routine { routine_id } => {
+            RunJob::Routine {
+                routine_id,
+                trigger,
+            } => {
                 if let Ok(Some(routine)) = self.db.get_routine(routine_id) {
                     let task_title = routine.title.clone();
                     if let Ok(task) = self.db.upsert_task(
@@ -886,7 +982,8 @@ impl OpenBudEngine {
                         let _ = self.events.send(ServerEvent::TaskUpdated(task));
                     }
                 }
-                self.advance_routine(routine_id);
+                self.scan_goal_progress(agent, text);
+                self.advance_routine(routine_id, RoutineOutcome::Success, *trigger);
                 if let Ok(audit) = self.db.add_audit(
                     Some(&agent.id),
                     "routine_run",
@@ -942,7 +1039,10 @@ impl OpenBudEngine {
         }
         let (audit_type, summary) = match job {
             RunJob::Chat => ("turn_failed", format!("{} turn failed", agent.name)),
-            RunJob::Routine { routine_id } => {
+            RunJob::Routine {
+                routine_id,
+                trigger,
+            } => {
                 if let Ok(task) = self.db.upsert_task(
                     &agent.id,
                     &run.title,
@@ -951,7 +1051,11 @@ impl OpenBudEngine {
                 ) {
                     let _ = self.events.send(ServerEvent::TaskUpdated(task));
                 }
-                self.advance_routine(routine_id);
+                self.advance_routine(
+                    routine_id,
+                    RoutineOutcome::Failed(&error.to_string()),
+                    *trigger,
+                );
                 ("routine_failed", format!("Routine '{}' failed", run.title))
             }
         };
@@ -1002,8 +1106,12 @@ impl OpenBudEngine {
         ) {
             let _ = self.events.send(ServerEvent::MessageCreated(msg));
         }
-        if let RunJob::Routine { routine_id } = job {
-            self.advance_routine(routine_id);
+        if let RunJob::Routine {
+            routine_id,
+            trigger,
+        } = job
+        {
+            self.advance_routine(routine_id, RoutineOutcome::Cancelled, *trigger);
         }
         if let Ok(audit) = self.db.add_audit(
             Some(&agent.id),
@@ -1089,6 +1197,22 @@ impl OpenBudEngine {
     }
 
     pub async fn run_routine_now(&self, routine_id: &str) -> Result<Routine> {
+        self.enqueue_routine(routine_id, "routine", false).await
+    }
+
+    /// Fire a routine immediately as an event trigger (webhook/manual):
+    /// same execution path as a scheduled run, but finishing does not
+    /// advance or otherwise perturb the routine's schedule.
+    pub async fn fire_routine_trigger(&self, routine_id: &str) -> Result<Routine> {
+        self.enqueue_routine(routine_id, "trigger", true).await
+    }
+
+    async fn enqueue_routine(
+        &self,
+        routine_id: &str,
+        kind: &str,
+        trigger: bool,
+    ) -> Result<Routine> {
         let routine = self
             .db
             .get_routine(routine_id)?
@@ -1097,6 +1221,13 @@ impl OpenBudEngine {
         if self.db.is_kill_switch_paused().unwrap_or(false) {
             return Err(anyhow!(
                 "Kill switch is active; resume OpenBud before running routines."
+            ));
+        }
+
+        if self.db.has_active_routine_run(&routine.id).unwrap_or(false) {
+            return Err(anyhow!(
+                "Routine '{}' already has an active run",
+                routine.title
             ));
         }
 
@@ -1114,7 +1245,7 @@ impl OpenBudEngine {
         // when the run finishes (see finishers), never on enqueue.
         let run = self.db.create_run(
             &agent.id,
-            "routine",
+            kind,
             &routine.title,
             Some(&routine.id),
             &truncate_preview(&prompt),
@@ -1125,6 +1256,7 @@ impl OpenBudEngine {
             prompt,
             RunJob::Routine {
                 routine_id: routine.id.clone(),
+                trigger,
             },
         )
         .await;
@@ -1302,7 +1434,38 @@ impl OpenBudEngine {
 /// (chat reply vs routine card + schedule advancement).
 enum RunJob {
     Chat,
-    Routine { routine_id: String },
+    Routine { routine_id: String, trigger: bool },
+}
+
+/// How a routine run ended, for schedule advancement.
+enum RoutineOutcome<'a> {
+    Success,
+    Failed(&'a str),
+    Cancelled,
+}
+
+/// First "<digits>%" value in a line, bounded to 0..=100.
+fn parse_percent(line: &str) -> Option<i64> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'%' {
+                if let Ok(v) = line[start..i].parse::<i64>() {
+                    if (0..=100).contains(&v) {
+                        return Some(v);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Bound the size of raw event payloads persisted on runs.

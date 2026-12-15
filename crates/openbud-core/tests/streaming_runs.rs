@@ -5,7 +5,10 @@
 //! the decision being delivered to the server; execution failure surfacing
 //! truthfully (no fabricated assistant reply, run marked failed, audit entry).
 
-use openbud_core::{models::SendMessageRequest, OpenBudEngine};
+use openbud_core::{
+    models::{CreateRoutineRequest, SendMessageRequest},
+    OpenBudEngine,
+};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +21,7 @@ enum Mode {
     PermissionFlow,
     FailExecution,
     DreamFlow,
+    GoalProgressFlow,
 }
 
 #[derive(Clone)]
@@ -129,6 +133,20 @@ async fn emit_sequence(state: FakeState) {
                 &state,
                 "session.text.delta",
                 json!({ "sessionID": sid, "ordinal": 0, "delta": "- Prefers concise, direct answers\n- Building OpenBud persistent memory" }),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.execution.succeeded",
+                json!({ "sessionID": sid }),
+            )
+            .await;
+        }
+        Mode::GoalProgressFlow => {
+            send_event(
+                &state,
+                "session.text.delta",
+                json!({ "sessionID": sid, "ordinal": 0, "delta": "Status update:\nMaintain zero failing tests across local repos — progress 85%." }),
             )
             .await;
             send_event(
@@ -498,4 +516,205 @@ async fn dreaming_consolidates_into_agent_scope() {
 
     let audit = engine.db.list_audit_logs(10).unwrap();
     assert!(audit.iter().any(|a| a.event_type == "memory_dream"));
+}
+
+fn parse_ts(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+fn make_routine(engine: &OpenBudEngine, agent_id: &str, title: &str) -> String {
+    engine
+        .db
+        .create_routine(CreateRoutineRequest {
+            agent_id: agent_id.to_string(),
+            title: title.to_string(),
+            schedule_label: "Every 1 hour".to_string(),
+            interval_seconds: 3600,
+            prompt: "Do the work and report status.".to_string(),
+            schedule_kind: None,
+            schedule_time: None,
+            timezone: None,
+        })
+        .unwrap()
+        .id
+}
+
+fn latest_run(engine: &OpenBudEngine, agent_id: &str) -> openbud_core::models::Run {
+    engine
+        .db
+        .list_runs(Some(agent_id), 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn routine_success_advances_schedule_and_updates_goal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, _fake) = start_fake(Mode::GoalProgressFlow).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+    let routine_id = make_routine(&engine, "code-watcher", "Daily test sweep");
+    let before = engine.db.get_routine(&routine_id).unwrap().unwrap();
+    assert_eq!(before.attempts, 0);
+
+    engine.run_routine_now(&routine_id).await.unwrap();
+    wait_until(
+        || latest_run(&engine, "code-watcher").status == "succeeded",
+        10,
+        "routine run to succeed",
+    )
+    .await;
+
+    let run = latest_run(&engine, "code-watcher");
+    assert_eq!(run.kind, "routine");
+    let after = engine.db.get_routine(&routine_id).unwrap().unwrap();
+    assert_eq!(after.attempts, 0);
+    assert!(after.last_error.is_none());
+    assert!(
+        after.next_run_at > before.next_run_at,
+        "schedule must advance"
+    );
+
+    let goals = engine.db.list_goals(Some("code-watcher")).unwrap();
+    let goal = goals
+        .iter()
+        .find(|g| g.title.contains("zero failing tests"))
+        .unwrap();
+    assert_eq!(
+        goal.progress, 85,
+        "goal progress scanned from routine reply"
+    );
+    let audit = engine.db.list_audit_logs(20).unwrap();
+    assert!(audit.iter().any(|a| a.event_type == "goal_progress"));
+}
+
+#[tokio::test]
+async fn routine_failure_backs_off_then_resets() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, _fake) = start_fake(Mode::FailExecution).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+    let routine_id = make_routine(&engine, "inbox-triage", "Failing sweep");
+
+    for expected_attempts in [1i64, 2] {
+        engine.run_routine_now(&routine_id).await.unwrap();
+        wait_until(
+            || latest_run(&engine, "inbox-triage").status == "failed",
+            10,
+            "routine run to fail",
+        )
+        .await;
+        let r = engine.db.get_routine(&routine_id).unwrap().unwrap();
+        assert_eq!(r.attempts, expected_attempts);
+        assert!(r.last_error.as_deref().unwrap_or("").contains("boom"));
+        let until_next = (parse_ts(&r.next_run_at) - chrono::Utc::now()).num_seconds();
+        assert!(
+            (30..=180).contains(&until_next),
+            "backoff next run should be ~60-120s out, got {until_next}s"
+        );
+    }
+
+    // Third failure exhausts retries: attempts reset, next scheduled slot.
+    engine.run_routine_now(&routine_id).await.unwrap();
+    wait_until(
+        || {
+            let r = engine.db.get_routine(&routine_id).unwrap().unwrap();
+            r.attempts == 0 && r.last_error.is_some()
+        },
+        10,
+        "attempts reset after exhaustion",
+    )
+    .await;
+    let r = engine.db.get_routine(&routine_id).unwrap().unwrap();
+    let until_next = (parse_ts(&r.next_run_at) - chrono::Utc::now()).num_seconds();
+    assert!(
+        (3500..=3700).contains(&until_next),
+        "after exhaustion next run should be the next hourly slot, got {until_next}s"
+    );
+}
+
+#[tokio::test]
+async fn overlap_rejected_and_trigger_preserves_schedule() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (port, _fake) = start_fake(Mode::PermissionFlow).await;
+    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
+        .await
+        .unwrap();
+    let routine_id = make_routine(&engine, "research-muse", "Weekly digest");
+
+    engine.run_routine_now(&routine_id).await.unwrap();
+    wait_until(
+        || latest_run(&engine, "research-muse").status == "waiting_approval",
+        10,
+        "routine run to wait for approval",
+    )
+    .await;
+
+    let err = engine.run_routine_now(&routine_id).await.unwrap_err();
+    assert!(
+        err.to_string().contains("already has an active run"),
+        "got: {err}"
+    );
+
+    let live_pending = |engine: &OpenBudEngine| {
+        engine
+            .db
+            .list_approvals()
+            .unwrap()
+            .into_iter()
+            .find(|a| {
+                a.status == "pending"
+                    && a.payload
+                        .get("permission_request_id")
+                        .and_then(|v| v.as_str())
+                        == Some("perm-1")
+                    && a.agent_id == "research-muse"
+            })
+            .expect("live pending approval")
+            .id
+    };
+    let first = live_pending(&engine);
+    engine.resolve_approval(&first, true).await.unwrap();
+    wait_until(
+        || latest_run(&engine, "research-muse").status == "succeeded",
+        10,
+        "routine run to succeed after approval",
+    )
+    .await;
+    let scheduled_next = engine
+        .db
+        .get_routine(&routine_id)
+        .unwrap()
+        .unwrap()
+        .next_run_at;
+
+    engine.fire_routine_trigger(&routine_id).await.unwrap();
+    wait_until(
+        || latest_run(&engine, "research-muse").status == "waiting_approval",
+        10,
+        "trigger run to wait for approval",
+    )
+    .await;
+    let second = live_pending(&engine);
+    engine.resolve_approval(&second, true).await.unwrap();
+    wait_until(
+        || {
+            let r = latest_run(&engine, "research-muse");
+            r.kind == "trigger" && r.status == "succeeded"
+        },
+        10,
+        "trigger run to succeed",
+    )
+    .await;
+    let after = engine.db.get_routine(&routine_id).unwrap().unwrap();
+    assert_eq!(
+        after.next_run_at, scheduled_next,
+        "trigger runs must not perturb the schedule"
+    );
 }
