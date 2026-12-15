@@ -16,13 +16,15 @@ Audit reference: `D:\Codebase\dsh-plugins\OPENBUD_AUDIT_REPORT.md`.
 - [x] Bonus: fixed pre-existing desktop build breaks (workspace exclude for src-tauri, missing tauri icon) (`47e3e75`)
 
 ## Phase 2 — Execution foundation
-- [ ] Durable `runs` + `run_events` tables (versioned migrations preserving existing data)
-- [ ] Streaming OpenCode integration (event subscription → SSE to UI; remove 60s ceiling)
-- [ ] Per-workspace OpenCode server pool; per-agent workspace/model honored
-- [ ] Approval interrupts wired to OpenCode permission events (pause/resume/reject real)
-- [ ] Per-agent execution serialization; abort/cancel support
-- [ ] Boot reconciliation (stale working/running states)
-- [ ] Continuous health supervision + respawn; truthful runtime status
+- [x] Durable `runs` + `run_events` tables (versioned migrations preserving existing data) (`588a37c`)
+- [x] Streaming OpenCode v2 integration (`/api/event`, prompt_async; 60s ceiling gone) (`82df23d`)
+- [x] Per-workspace OpenCode server pool; per-agent workspace resolved per run; model pinning supported
+- [x] Approval interrupts wired to `permission.asked` (pause → decide → single delivery to server) (`82df23d`)
+- [x] Per-agent execution serialization; cancel via flag + `/interrupt`
+- [x] Boot reconciliation (stale runs interrupted, agent statuses reset, audited)
+- [x] Continuous health supervision (scheduler ~60s reprobe + respawn); version surfaced in runtime status
+- [x] Hermetic fake-OpenCode integration tests: permission flow + truthful failure (`27ec54c`)
+- [ ] Live verification against installed OpenCode v2.5.1 (Phase 6 acceptance tests)
 
 ## Phase 3 — Memory v2
 - [ ] Per-agent scoped memory (+ shared user scope)
