@@ -91,10 +91,31 @@ impl OpenCodeClient {
             );
         }
 
-        // Try spawning `opencode serve --hostname 127.0.0.1 --port <port>`
-        let spawn_result = {
-            let mut guard = self.child.lock().unwrap();
-            if guard.is_none() {
+        // Two spawn cycles: after a crash/kill the first cycle may find a
+        // lingering wrapper (e.g. a cmd shim whose node child died) still
+        // holding the child slot while health fails. The second cycle kills
+        // any unresponsive child and respawns cleanly. Without reaping, a
+        // dead server would hold the slot forever and never recover.
+        for _attempt in 0..2 {
+            {
+                let mut guard = self.child.lock().unwrap();
+                if let Some(mut child) = guard.take() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            warn!("opencode serve exited ({status}); respawning");
+                        }
+                        Ok(None) => {
+                            warn!("opencode serve unresponsive; killing for respawn");
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            let spawn_result = {
+                let mut guard = self.child.lock().unwrap();
                 let (program, prefix) = resolve_opencode_program();
                 let mut cmd = Command::new(&program);
                 cmd.args(&prefix)
@@ -131,20 +152,18 @@ impl OpenCodeClient {
                         Err(e.to_string())
                     }
                 }
-            } else {
-                Ok(())
+            };
+
+            if let Err(err) = spawn_result {
+                return (false, Some(format!("opencode CLI unavailable: {}", err)));
             }
-        };
 
-        if let Err(err) = spawn_result {
-            return (false, Some(format!("opencode CLI unavailable: {}", err)));
-        }
-
-        // Wait briefly for the server to bind
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            if self.health_check().await {
-                return (true, None);
+            // Wait briefly for the server to bind
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if self.health_check().await {
+                    return (true, None);
+                }
             }
         }
 
