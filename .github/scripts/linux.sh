@@ -9,7 +9,8 @@ cp "$BUNDLE"/appimage/*"${version}"*.AppImage "$prefix.AppImage"
 test "$(dpkg-deb -f "$prefix.deb" Version)" = "$version"
 test "$(rpm -qp --queryformat '%{VERSION}' "$prefix.rpm")" = "$version"
 dpkg-deb -x "$prefix.deb" deb
-rpm2cpio "$prefix.rpm" | (mkdir rpm && cd rpm && cpio -id --quiet)
+mkdir rpm
+bsdtar -xf "$prefix.rpm" -C rpm
 offset=$("$prefix.AppImage" --appimage-offset)
 unsquashfs -no-progress -o "$offset" "$prefix.AppImage"
 test -x squashfs-root/AppRun
