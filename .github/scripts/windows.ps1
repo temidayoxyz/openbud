@@ -1,15 +1,16 @@
 $ErrorActionPreference = "Stop"
 $version = (Get-Content web/package.json -Raw | ConvertFrom-Json).version
 New-Item -ItemType Directory -Path verified | Out-Null
-$prefix = "$PWD/verified/OpenBud_${version}_x64"
+$prefix = Join-Path (Resolve-Path verified).Path "OpenBud_${version}_x64"
 $msi = "$prefix.msi"
 $exe = "$prefix-setup.exe"
 Copy-Item "$env:BUNDLE/msi/*.msi" $msi
 Copy-Item "$env:BUNDLE/nsis/*.exe" $exe
-$dest = "$env:RUNNER_TEMP/openbud-msi"
+$dest = Join-Path $env:RUNNER_TEMP "openbud-msi"
+$msi = (Get-Item -LiteralPath $msi).FullName
 $process = Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$dest`"" -Wait -PassThru
 if ($process.ExitCode -ne 0) { throw "MSI extraction failed with $($process.ExitCode)" }
-$nsis = "$env:RUNNER_TEMP/openbud-nsis"
+$nsis = Join-Path $env:RUNNER_TEMP "openbud-nsis"
 7z x -y "-o$nsis" $exe
 if ($LASTEXITCODE -ne 0) { throw "NSIS extraction failed" }
 foreach ($folder in @($dest, $nsis)) {

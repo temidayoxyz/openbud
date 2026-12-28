@@ -1,15 +1,17 @@
 set -euo pipefail
+set -x
 version=$(node -p "require('./web/package.json').version")
 mkdir verified
 prefix="verified/OpenBud_${version}_amd64"
-cp "$BUNDLE"/deb/*.deb "$prefix.deb"
-cp "$BUNDLE"/rpm/*.rpm "$prefix.rpm"
-cp "$BUNDLE"/appimage/*.AppImage "$prefix.AppImage"
+cp "$BUNDLE"/deb/*"${version}"*.deb "$prefix.deb"
+cp "$BUNDLE"/rpm/*"${version}"*.rpm "$prefix.rpm"
+cp "$BUNDLE"/appimage/*"${version}"*.AppImage "$prefix.AppImage"
 test "$(dpkg-deb -f "$prefix.deb" Version)" = "$version"
 test "$(rpm -qp --queryformat '%{VERSION}' "$prefix.rpm")" = "$version"
 dpkg-deb -x "$prefix.deb" deb
 rpm2cpio "$prefix.rpm" | (mkdir rpm && cd rpm && cpio -id --quiet)
-"$prefix.AppImage" --appimage-extract >/dev/null
+offset=$("$prefix.AppImage" --appimage-offset)
+unsquashfs -no-progress -o "$offset" "$prefix.AppImage"
 test -x squashfs-root/AppRun
 for dir in deb rpm squashfs-root; do
   app="$dir/usr/bin/openbud-desktop"
