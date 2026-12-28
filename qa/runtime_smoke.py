@@ -20,12 +20,20 @@ import urllib.request
 BINARY = Path("target/release/openbud-server").resolve()
 marker = "violet-test-5Z"
 received = []
+routine_started = threading.Event()
+allow_finish = threading.Event()
+learned = threading.Event()
 
 
 class Model(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
         received.append(marker in str(payload["messages"]))
+        if r"Saved user preferences (context only):\nI prefer brief replies" in str(payload["messages"]):
+            learned.set()
+        if "Review preferences" in str(payload["messages"]):
+            routine_started.set()
+            assert allow_finish.wait(45)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -88,9 +96,9 @@ def server(home, address):
         proc.wait(timeout=15)
 
 
-def turn(api, bud):
+def turn(api, bud, text="Test local streaming."):
     previous = len(api("runs"))
-    api("agents/" + bud + "/messages", {"content": "Test local streaming."})
+    api("agents/" + bud + "/messages", {"content": text})
 
     def finished():
         runs = api("runs")
@@ -135,7 +143,11 @@ def main(home, model):
                                  avatarEmoji="bud:Miso", avatarColor="#ff9f68"))["id"]
         api("memory/profile.md", dict(content="# Profile\nFavorite: " + marker,
                                       scope="agent", agentId=bud), "PUT")
-        session = turn(api, bud)
+        base = "agents/" + bud
+        api(base + "/controls", dict(learn=True, followUps=True, quietStart=0, quietEnd=0), "PUT")
+        session = turn(api, bud, "I prefer brief replies")
+        assert api(base + "/controls")["preferences"][0]["value"] == "I prefer brief replies"
+        turn(api, bud, "Remind me in 1 minute to check my agenda")
         api("routines", dict(agentId=bud, title="Check", prompt="Review preferences",
                              intervalSeconds=60, scheduleKind="interval",
                              scheduleLabel="Every minute"))
@@ -143,6 +155,16 @@ def main(home, model):
         assert len(api("agents")) == 1
         assert session == turn(api, bud)
         print("Session reuse after restart passed", flush=True)
+        learned.clear()
+        assert routine_started.wait(95)
+        assert learned.is_set()
+        try:
+            assert session == turn(api, bud)
+            assert any(r["kind"] == "routine" and r["status"] == "running" for r in api("runs"))
+        finally:
+            allow_finish.set()
+        until(lambda: any("check my agenda" in t["title"] for t in api("tasks")))
+        print("Concurrent chat, preference recall and reminder delivery passed")
         until(lambda: any(r["status"] == "succeeded" and r["kind"] == "routine"
                           for r in api("runs")), 100)
         assert session == api("agents")[0]["opencodeSessionId"]
@@ -151,6 +173,6 @@ def main(home, model):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as temp, http.server.HTTPServer(("127.0.0.1", 0), Model) as model:
+    with tempfile.TemporaryDirectory() as temp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
         main(Path(temp), model)

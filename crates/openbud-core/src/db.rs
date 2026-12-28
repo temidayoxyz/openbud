@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
@@ -138,6 +138,7 @@ impl Database {
             ",
         )?;
         migrate_v2(&conn)?;
+        conn.execute_batch(crate::personal::SCHEMA)?;
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('kill_switch_paused', 'false')",
             [],
@@ -297,7 +298,10 @@ impl Database {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "UPDATE agents
-                 SET status = ?2,
+                 SET status = CASE
+                     WHEN EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status='waiting_approval') THEN 'needs_input'
+                     WHEN EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status='running') THEN 'working'
+                     ELSE ?2 END,
                      opencode_session_id = COALESCE(?3, opencode_session_id),
                      last_message_preview = COALESCE(?4, last_message_preview),
                      unread_count = MAX(0, unread_count + ?5),
@@ -944,6 +948,18 @@ impl Database {
         routine_id: Option<&str>,
         prompt_preview: &str,
     ) -> Result<Run> {
+        self.enqueue(agent_id, kind, title, routine_id, prompt_preview, None)
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        agent_id: &str,
+        kind: &str,
+        title: &str,
+        routine_id: Option<&str>,
+        prompt_preview: &str,
+        checkpoint: Option<(&str, &str)>,
+    ) -> Result<Run> {
         let now = Utc::now().to_rfc3339();
         let run = Run {
             id: Uuid::new_v4().to_string(),
@@ -960,7 +976,8 @@ impl Database {
             started_at: None,
             finished_at: None,
         };
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
         // Claim the routine in the INSERT itself, including across connections.
         let inserted = conn.execute(
             "INSERT INTO runs (id, agent_id, kind, status, title, routine_id, opencode_session_id, prompt_preview, result_preview, error, created_at, started_at, finished_at)
@@ -985,6 +1002,13 @@ impl Database {
             ],
         )?;
         anyhow::ensure!(inserted == 1, "Routine already has an active run");
+        if let Some((request, workspace)) = checkpoint {
+            conn.execute(
+                "INSERT INTO checkpoints VALUES(?1,?2,'ready',?3)",
+                params![run.id, request, workspace],
+            )?;
+        }
+        conn.commit()?;
         Ok(run)
     }
 
@@ -1092,14 +1116,15 @@ impl Database {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Boot reconciliation: any run left queued/running/waiting by a previous
-    /// process was interrupted; mark it so history is truthful. Returns the
-    /// interrupted runs so the engine can audit them.
+    /// Preserve only work known to be unsent. Ambiguous runs require review.
     pub fn interrupt_stale_runs(&self) -> Result<Vec<Run>> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
+        conn.execute("UPDATE runs SET status='queued',started_at=NULL WHERE status='running' AND id IN(SELECT run_id FROM checkpoints WHERE phase='ready')",[])?;
+        conn.execute("UPDATE runs SET status='cancelled',finished_at=?1 WHERE status IN ('queued','running','waiting_approval') AND id IN(SELECT run_id FROM checkpoints WHERE phase='cancelled')",[&now])?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE status IN ('queued', 'running', 'waiting_approval') ORDER BY created_at ASC"
+            "SELECT {RUN_COLUMNS} FROM runs WHERE status IN ('queued', 'running', 'waiting_approval') AND id NOT IN (SELECT run_id FROM checkpoints WHERE phase='ready') ORDER BY created_at ASC"
         ))?;
         let stale: Vec<Run> = stmt
             .query_map([], run_from_row)?
@@ -1109,10 +1134,20 @@ impl Database {
             conn.execute(
                 "UPDATE runs SET status = 'interrupted', finished_at = ?1,
                     error = COALESCE(error, 'Interrupted by application restart')
-                 WHERE status IN ('queued', 'running', 'waiting_approval')",
+                 WHERE status IN ('queued', 'running', 'waiting_approval') AND id NOT IN (SELECT run_id FROM checkpoints WHERE phase='ready')",
                 params![now],
             )?;
         }
+        for run in &stale {
+            if let Some(id) = &run.routine_id {
+                conn.execute("UPDATE routines SET enabled=0,last_error='Interrupted. Review before enabling.' WHERE id=?1",[id])?;
+            }
+            conn.execute(
+                "UPDATE agents SET opencode_session_id=NULL WHERE id=?1 AND opencode_session_id=?2",
+                params![run.agent_id, run.opencode_session_id],
+            )?;
+        }
+        conn.commit()?;
         Ok(stale)
     }
 

@@ -60,6 +60,25 @@ export default function App() {
   const [routines, setRoutines] = useState<Routine[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  useEffect(() => {
+    const attend = () => {
+      const pending = approvals.find((a) => a.status === "pending");
+      if (pending) {
+        setSelectedAgentId(pending.agentId);
+        setTab("chat");
+      } else setTab("tasks");
+    };
+    const showTasks = () => setTab("tasks");
+    const showRuns = () => setTab("runs");
+    window.addEventListener("openbud-attention", attend);
+    window.addEventListener("openbud-tasks", showTasks);
+    window.addEventListener("openbud-runs", showRuns);
+    return () => {
+      window.removeEventListener("openbud-attention", attend);
+      window.removeEventListener("openbud-tasks", showTasks);
+      window.removeEventListener("openbud-runs", showRuns);
+    };
+  }, [approvals]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [runEvents, setRunEvents] = useState<Record<string, RunEvent[]>>({});
   const [userMemoryFiles, setUserMemoryFiles] = useState<MemoryFile[]>([]);
@@ -352,11 +371,15 @@ export default function App() {
   const activeRun =
     runs.find(
       (r) =>
+        r.kind === "chat" &&
         r.agentId === selectedAgent?.id &&
         ["running", "waiting_approval"].includes(r.status),
     ) ??
     runs.find(
-      (r) => r.agentId === selectedAgent?.id && r.status === "queued",
+      (r) =>
+        r.kind === "chat" &&
+        r.agentId === selectedAgent?.id &&
+        r.status === "queued",
     ) ??
     null;
   const activeRunEvents = activeRun ? (runEvents[activeRun.id] ?? []) : [];
@@ -883,6 +906,16 @@ export default function App() {
                   onResolveApproval={handleResolveApproval}
                   onTriggerDream={() => handleTriggerDream(selectedAgent.id)}
                   activeRun={activeRun}
+                  onOpenBackground={
+                    runs.some(
+                      (r) =>
+                        r.agentId === selectedAgent.id &&
+                        r.kind !== "chat" &&
+                        ACTIVE_STATUSES.has(r.status),
+                    )
+                      ? () => setTab("runs")
+                      : undefined
+                  }
                   streamingText={streamingText}
                   activityNotes={activityNotes}
                   onCancelRun={handleCancelRun}
@@ -960,6 +993,7 @@ export default function App() {
 
             {tab === "settings" && (
               <SettingsView
+                agents={agents}
                 runtime={runtime}
                 onToggleKillSwitch={handleToggleKillSwitch}
                 onRefreshRuntime={handleRefreshRuntime}

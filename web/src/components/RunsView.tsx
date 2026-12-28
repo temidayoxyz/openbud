@@ -1,3 +1,4 @@
+import { ReviewRun } from "./BudControls";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Square } from "lucide-react";
 import { api } from "../api";
@@ -182,6 +183,9 @@ export function RunsView({
                       </button>
                     )}
                   </div>
+                  {run.status === "interrupted" && agent && (
+                    <ReviewRun run={run} open={onOpenAgent} />
+                  )}
                   {run.error && (
                     <p className="mt-2 text-xs text-rose-700" role="alert">
                       {run.error}

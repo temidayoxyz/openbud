@@ -30,6 +30,7 @@ interface Props {
   onResolveApproval: (approvalId: string, approved: boolean) => Promise<void>;
   onTriggerDream: () => Promise<void>;
   activeRun: Run | null;
+  onOpenBackground?: () => void;
   streamingText: string;
   activityNotes: string[];
   onCancelRun: (runId: string) => Promise<void>;
@@ -66,6 +67,7 @@ export function ChatThread({
   onResolveApproval,
   onTriggerDream,
   activeRun,
+  onOpenBackground,
   streamingText,
   activityNotes,
   onCancelRun,
@@ -212,6 +214,14 @@ export function ChatThread({
           </button>
         </div>
       </header>
+      {onOpenBackground && (
+        <button
+          onClick={onOpenBackground}
+          className="text-xs text-brand py-2 bg-shell"
+        >
+          View background work in Runs →
+        </button>
+      )}
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
@@ -417,10 +427,8 @@ export function ChatThread({
         </div>
         {activeRun && (
           <p className="mx-auto mt-1.5 max-w-2xl text-[11px] text-neutral-400">
-            {activeRun.kind === "routine"
-              ? "A scheduled routine is running for this Bud."
-              : "This Bud is working on your last message."}{" "}
-            You can keep typing — new messages queue behind it.
+            This Bud is working on your last message. You can keep typing. New
+            messages queue behind it.
           </p>
         )}
       </div>

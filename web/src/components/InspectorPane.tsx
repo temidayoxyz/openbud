@@ -1,3 +1,4 @@
+import { BudControls } from "./BudControls";
 import { useState } from "react";
 import { Clock, Pause, Play, Plus, Terminal, X, Zap } from "lucide-react";
 import type { CreateRoutineData } from "../api";
@@ -128,6 +129,7 @@ export function InspectorPane({
       >
         Edit Bud
       </button>
+      <BudControls key={agent.id} id={agent.id} name={agent.name} />
       <div className="rounded-xl border border-black/[0.07] bg-surface p-3.5 shadow-xs">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">

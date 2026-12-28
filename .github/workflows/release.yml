@@ -63,7 +63,7 @@ jobs:
             - macOS: OpenBud_*.dmg (unsigned: right-click the app and choose Open on first launch)
             - Linux: OpenBud_*.AppImage or .deb
 
-            Requirement: the OpenCode CLI installed and authenticated (opencode --version). OpenBud spawns and supervises its own opencode serve per workspace.
+            Install the pinned OpenCode runtime during setup or use your own CLI. Configure a provider before sending a task. OpenBud spawns and supervises its own opencode serve per workspace.
 
             ## Highlights
             - Durable, inspectable runs for every chat turn and routine execution

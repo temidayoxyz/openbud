@@ -78,6 +78,12 @@ pub fn spawn_scheduler(engine: OpenBudEngine) {
                 continue;
             }
 
+            if let Err(error) = engine.check_followups() {
+                warn!("Follow-up scan failed: {error}");
+            }
+            if let Err(error) = engine.scan_watches().await {
+                warn!("Workspace watch failed: {error}");
+            }
             match engine.db.due_routines() {
                 Ok(routines) => {
                     for routine in routines {

@@ -7,6 +7,7 @@ use tauri::{
     tray::TrayIconBuilder,
     Manager,
 };
+use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -17,6 +18,7 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // Prefer explicit paths and existing desktop databases before the platform default.
             let legacy = std::env::current_dir()?.join(".openbud");
@@ -42,6 +44,51 @@ fn main() {
                 start_server(app_data, workspace_dir, 4098, 4096).await
             })?;
 
+            let handle = app.handle().clone();
+            app.notification().on_action(move |action| {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                    let body = action
+                        .notification()
+                        .and_then(|n| n.body())
+                        .unwrap_or_default();
+                    let target = if body.contains("failed") {
+                        "runs"
+                    } else if body.contains("Tasks") {
+                        "tasks"
+                    } else {
+                        "attention"
+                    };
+                    let _ = window.eval(format!(
+                        "window.dispatchEvent(new Event('openbud-{target}'))"
+                    ));
+                }
+            })?;
+            let mut events = engine.events.subscribe();
+            let receiver = engine.clone();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(event) => {
+                            if let Some(body) = receiver.notification(&event) {
+                                if let Err(error) = handle
+                                    .notification()
+                                    .builder()
+                                    .title("OpenBud")
+                                    .body(body)
+                                    .show()
+                                {
+                                    eprintln!("Notification unavailable: {error}");
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
             if let Some(window) = app.get_webview_window("main") {
                 let url = format!("http://{}", addr);
                 window.navigate(url.parse()?)?;

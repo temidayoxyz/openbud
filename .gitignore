@@ -7,4 +7,6 @@ web/dist/
 *.db-shm
 *.tsbuildinfo
 *.log
+__pycache__/
+src-tauri/gen/schemas/linux-schema.json
 .env*

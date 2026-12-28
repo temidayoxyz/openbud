@@ -1,3 +1,4 @@
+import { RuntimeInstall } from "./BudControls";
 import { AvatarPicker, defaultAvatar, defaultColor } from "./BudAvatar";
 import { useEffect, useState } from "react";
 import {
@@ -155,6 +156,10 @@ export function Setup({
                   ? `OpenCode ${runtime.opencodeVersion ?? ""} connected`
                   : "OpenCode is offline"}
               </p>
+              <RuntimeInstall
+                refresh={onRefresh}
+                connected={runtime?.opencodeConnected}
+              />
               {runtime?.opencodeConnected && (
                 <label>
                   Model

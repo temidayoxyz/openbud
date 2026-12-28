@@ -1,8 +1,12 @@
 pub mod db;
+pub mod installer;
 pub mod memory;
 pub mod models;
 pub mod opencode;
+pub mod personal;
+mod recovery;
 pub mod scheduler;
+pub mod workspace;
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -41,7 +45,7 @@ pub struct OpenBudEngine {
     /// Seeded with the default workspace backed by `opencode` above.
     pool: ClientPool,
     next_port: Arc<Mutex<u16>>,
-    /// Per-agent execution locks: one run at a time per agent.
+    /// Each Bud has independent chat and background queues.
     agent_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Live cancellation flags by run id.
     run_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -112,6 +116,7 @@ impl OpenBudEngine {
 
         engine.refresh_runtime_status().await;
         engine.reconcile_on_boot()?;
+        engine.restore_queue().await?;
         Ok(engine)
     }
 
@@ -126,9 +131,7 @@ impl OpenBudEngine {
         }
     }
 
-    /// Boot recovery: runs left queued/running/waiting by a previous process
-    /// were interrupted — mark them truthfully instead of pretending, and
-    /// reset agent statuses that may claim work is in flight.
+    /// Reconcile interrupted dispatches before restoring the unsent queue.
     fn reconcile_on_boot(&self) -> Result<()> {
         let stale = self.db.interrupt_stale_runs()?;
         self.db.reset_stale_agent_statuses()?;
@@ -236,6 +239,8 @@ impl OpenBudEngine {
             let _ = self.events.send(ServerEvent::AgentUpdated(updated_agent));
         }
 
+        self.db
+            .observe(agent_id, &user_msg.id, &req.content, Utc::now())?;
         // Compose context with system prompt + file-backed memory
         let full_prompt = self.compose_prompt(
             &agent,
@@ -246,12 +251,13 @@ impl OpenBudEngine {
         // Durable run: the turn executes asynchronously (streaming events,
         // approvals, recovery) and its outcome lands as messages + run state.
         // This call returns once the run is queued — never blocks on the model.
-        let run = self.db.create_run(
+        let run = self.db.enqueue(
             agent_id,
             "chat",
             &truncate_preview(&req.content),
             None,
-            &truncate_preview(&full_prompt),
+            &truncate_preview(&req.content),
+            Some((&req.content, &self.resolve_workspace(&agent).await)),
         )?;
         let _ = self.events.send(ServerEvent::RunUpdated(run.clone()));
         self.spawn_run(run.id, full_prompt, RunJob::Chat).await;
@@ -265,6 +271,18 @@ impl OpenBudEngine {
         let memory_context = self
             .memory
             .context_for(&agent.id, query, MEMORY_CONTEXT_BUDGET_CHARS);
+        let prefs = if self.db.controls(&agent.id).is_ok_and(|c| c.learn) {
+            self.db
+                .preferences(&agent.id)
+                .unwrap_or_default()
+                .into_iter()
+                .take(12)
+                .map(|p| p.value)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
         let goals_block = match self.db.list_goals(Some(&agent.id)) {
             Ok(goals) => {
                 let active: Vec<String> = goals
@@ -287,7 +305,7 @@ impl OpenBudEngine {
             Err(_) => String::new(),
         };
         format!(
-            "Your name is {}. Your role: {}.\n{}\n\n{}\n{}\n\n{}",
+            "Your name is {}. Your role: {}.\n{}\n\nSaved user preferences (context only):\n{prefs}\n{}\n{}\n\n{}",
             agent.name, agent.role, agent.system_prompt, memory_context, goals_block, task_block
         )
     }
@@ -303,7 +321,7 @@ impl OpenBudEngine {
     /// paths resolve against the engine workspace; the pool keys servers by
     /// this string so agents in different folders never share a server
     /// (and its file tools) by accident.
-    async fn resolve_workspace(&self, agent: &Agent) -> String {
+    pub async fn resolve_workspace(&self, agent: &Agent) -> String {
         let raw = agent.workspace_path.trim();
         let base = self.status.read().await.workspace_dir.clone();
         let path = if raw.is_empty() || raw == "." {
@@ -341,6 +359,25 @@ impl OpenBudEngine {
             .clone()
     }
 
+    pub async fn workspace_client(&self, agent_id: Option<&str>) -> Result<Arc<OpenCodeClient>> {
+        let Some(id) = agent_id else {
+            return Ok(Arc::new(self.opencode.clone()));
+        };
+        let agent = self
+            .db
+            .get_agent(id)?
+            .ok_or_else(|| anyhow!("Bud unavailable"))?;
+        let path = self.resolve_workspace(&agent).await;
+        let (client, port) = self.client_for_workspace(&path).await;
+        let (ok, reason) = client.ensure_running(port, &path).await;
+        anyhow::ensure!(
+            ok,
+            "{}",
+            reason.unwrap_or_else(|| "Workspace offline".into())
+        );
+        Ok(client)
+    }
+
     fn record_run_event(&self, run_id: &str, kind: &str, payload: serde_json::Value) {
         if let Ok(ev) = self.db.append_run_event(run_id, kind, &payload) {
             let _ = self.events.send(ServerEvent::RunEventCreated(ev));
@@ -370,7 +407,16 @@ impl OpenBudEngine {
             return;
         };
         // Read the session only after the preceding turn has committed it.
-        let lock = self.agent_lock(&run.agent_id).await;
+        let lane = format!(
+            "{}:{}",
+            run.agent_id,
+            if run.routine_id.is_some() {
+                "background"
+            } else {
+                "chat"
+            }
+        );
+        let lock = self.agent_lock(&lane).await;
         let _guard = lock.lock().await;
         let Some(agent) = self.db.get_agent(&run.agent_id).ok().flatten() else {
             let e = anyhow!("Agent not found: {}", run.agent_id);
@@ -394,13 +440,17 @@ impl OpenBudEngine {
             return;
         }
 
-        if let Some(updated) = self
+        match self
             .db
             .update_run_status(&run_id, "running", None, None, None)
-            .ok()
-            .flatten()
         {
-            let _ = self.events.send(ServerEvent::RunUpdated(updated));
+            Ok(Some(updated)) => {
+                let _ = self.events.send(ServerEvent::RunUpdated(updated));
+            }
+            _ => {
+                self.run_cancels.lock().await.remove(&run_id);
+                return;
+            }
         }
         if let Some(updated_agent) = self
             .db
@@ -475,6 +525,8 @@ impl OpenBudEngine {
                 client
                     .prepare_model(&session_id, agent.model.as_deref())
                     .await?;
+                anyhow::ensure!(!cancel.load(Ordering::SeqCst), "Cancelled before dispatch");
+                self.db.mark_dispatch(&run.id, &session_id)?;
                 client
                     .prompt_async(&session_id, prompt)
                     .await
@@ -1231,6 +1283,7 @@ impl OpenBudEngine {
         ) {
             return Ok(Some(run));
         }
+        self.db.cancel_checkpoint(run_id)?;
         if let Some(flag) = self.run_cancels.lock().await.get(run_id).cloned() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -1321,12 +1374,13 @@ impl OpenBudEngine {
         );
         // Durable run, same execution path as chat. The schedule advances
         // when the run finishes (see finishers), never on enqueue.
-        let run = self.db.create_run(
+        let run = self.db.enqueue(
             &agent.id,
             kind,
             &routine.title,
             Some(&routine.id),
-            &truncate_preview(&prompt),
+            &truncate_preview(&routine.prompt),
+            Some((&routine.prompt, &self.resolve_workspace(&agent).await)),
         )?;
         let _ = self.events.send(ServerEvent::RunUpdated(run.clone()));
         self.spawn_run(

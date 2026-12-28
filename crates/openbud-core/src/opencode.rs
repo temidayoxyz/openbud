@@ -529,6 +529,9 @@ fn resolve_opencode_program() -> (String, Vec<String>) {
         }
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(managed) = crate::installer::path() {
+        candidates.push(managed);
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             #[cfg(unix)]

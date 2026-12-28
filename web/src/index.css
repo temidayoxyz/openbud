@@ -313,3 +313,66 @@ a:focus-visible {
   padding: 10px 12px;
   font-weight: 400;
 }
+
+.bud-controls {
+  margin: auto;
+  width: min(31rem, 94vw);
+  max-height: 85dvh;
+  overflow: auto;
+  border-radius: 16px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  padding: 1.4rem;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  box-shadow: 0 16px 64px #0002;
+}
+.bud-controls::backdrop {
+  background: #11172866;
+}
+.bud-controls section {
+  padding-block: 1rem;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+}
+.bud-controls label {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+.bud-controls input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--color-brand);
+}
+.bud-controls fieldset {
+  min-width: 0;
+}
+.bud-controls p {
+  font-size: 13px;
+  line-height: 1.55;
+  margin-top: 0.35rem;
+  color: var(--color-neutral-500);
+}
+.bud-controls select {
+  padding: 0.4rem;
+  background: var(--color-shell);
+  border-radius: 7px;
+}
+.bud-controls button {
+  min-height: 32px;
+  color: var(--color-brand);
+  font-weight: 500;
+}
+.bud-controls button:hover {
+  text-decoration: underline;
+}
+.bud-controls header {
+  position: sticky;
+  top: -1.4rem;
+  margin: -1.4rem -1.4rem 0;
+  padding: 1rem 1.4rem 0.65rem;
+  background: var(--color-surface);
+  z-index: 1;
+}

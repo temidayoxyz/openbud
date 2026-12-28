@@ -1,3 +1,4 @@
+mod controls;
 use axum::{
     extract::{Path, Query, State},
     http::{header, Request, StatusCode, Uri},
@@ -118,6 +119,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models", get(list_models))
         .route("/health", get(get_health))
         .route("/runtime/refresh", post(refresh_runtime))
+        .route(
+            "/runtime/managed",
+            get(controls::managed).post(controls::install),
+        )
+        .route(
+            "/agents/{id}/controls",
+            get(controls::read)
+                .put(controls::write)
+                .post(controls::choose),
+        )
+        .route("/agents/{id}/files", get(controls::files))
+        .route("/runs/{id}/checkpoint", get(controls::checkpoint))
         .route("/kill-switch", post(set_kill_switch))
         .route("/dream", post(trigger_dream))
         .route("/events", get(sse_events))
@@ -260,10 +273,15 @@ async fn require_api_token(
 }
 
 type McpResponse = Result<Json<std::collections::BTreeMap<String, String>>, (StatusCode, String)>;
-async fn mcp_status(State(state): State<AppState>) -> McpResponse {
+async fn mcp_status(
+    State(state): State<AppState>,
+    Query(filter): Query<AgentFilter>,
+) -> McpResponse {
     state
         .engine
-        .opencode
+        .workspace_client(filter.agent_id.as_deref())
+        .await
+        .map_err(upstream_err)?
         .mcp_status()
         .await
         .map(Json)
@@ -272,16 +290,19 @@ async fn mcp_status(State(state): State<AppState>) -> McpResponse {
 
 async fn set_mcp(
     State(state): State<AppState>,
+    Query(filter): Query<AgentFilter>,
     Path(id): Path<String>,
     Json(body): Json<ToggleBody>,
 ) -> McpResponse {
     state
         .engine
-        .opencode
+        .workspace_client(filter.agent_id.as_deref())
+        .await
+        .map_err(upstream_err)?
         .set_mcp(&id, body.enabled)
         .await
         .map_err(upstream_err)?;
-    mcp_status(State(state)).await
+    mcp_status(State(state), Query(filter)).await
 }
 
 async fn list_models(

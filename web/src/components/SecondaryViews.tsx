@@ -1,3 +1,4 @@
+import { RuntimeInstall } from "./BudControls";
 import { api } from "../api";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -7,7 +8,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { AuditLog, MemoryFile, RuntimeStatus } from "../types";
+import type { Agent, AuditLog, MemoryFile, RuntimeStatus } from "../types";
 
 type Scope = "agent" | "user";
 
@@ -238,14 +239,17 @@ export function AuditView({ logs }: { logs: AuditLog[] }) {
 }
 
 export function SettingsView({
+  agents,
   runtime,
   onToggleKillSwitch,
   onRefreshRuntime,
 }: {
+  agents: Agent[];
   runtime: RuntimeStatus | null;
   onToggleKillSwitch: () => Promise<void>;
   onRefreshRuntime: () => Promise<void>;
 }) {
+  const [scope, setScope] = useState("");
   const rows: [string, string][] = [
     ["OpenCode endpoint", runtime?.opencodeUrl ?? "—"],
     ["OpenCode version", runtime?.opencodeVersion ?? "unknown"],
@@ -317,13 +321,30 @@ export function SettingsView({
           Conversations you start manually keep working. Running work finishes
           its current turn.
         </p>
-        <McpSettings />
+        <RuntimeInstall
+          refresh={onRefreshRuntime}
+          connected={runtime?.opencodeConnected}
+        />
+        <label className="setup mt-6 block text-sm">
+          MCP workspace
+          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            <option value="">Default workspace</option>
+            {agents
+              .filter((a) => a.workspacePath && a.workspacePath !== ".")
+              .map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name} · {a.workspacePath}
+                </option>
+              ))}
+          </select>
+        </label>
+        <McpSettings key={scope} scope={scope} />
       </div>
     </div>
   );
 }
 
-function McpSettings() {
+function McpSettings({ scope }: { scope: string }) {
   const [servers, setServers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -331,7 +352,13 @@ function McpSettings() {
     setBusy(true);
     setError("");
     try {
-      setServers(await api.mcp(name, enabled));
+      setServers(
+        await api.mcp(
+          name,
+          enabled,
+          scope ? "?agent_id=" + encodeURIComponent(scope) : "",
+        ),
+      );
     } catch (e) {
       setServers({});
       setError(e instanceof Error ? e.message : String(e));
@@ -355,8 +382,8 @@ function McpSettings() {
         </button>
       </div>
       <p className="my-2 text-sm text-neutral-500">
-        For the default workspace. Connecting can start a local tool or contact
-        a remote server. Only connect services you trust.
+        Selecting a workspace starts its OpenCode server. Connecting can start a
+        local tool or contact a remote server. Only connect services you trust.
       </p>
       {busy ? (
         <p role="status" className="text-sm">

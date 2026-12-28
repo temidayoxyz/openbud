@@ -36,7 +36,7 @@ export function ensureApiToken(refresh = false): Promise<string> {
   return tokenPromise;
 }
 
-async function req<T>(
+export async function req<T>(
   path: string,
   init?: RequestInit,
   retry = true,
@@ -79,13 +79,16 @@ export interface CreateRoutineData {
 }
 
 export const api = {
-  mcp: (name?: string, enabled?: boolean) =>
+  mcp: (name?: string, enabled?: boolean, workspace = "") =>
     name
-      ? req<Record<string, string>>(`/mcp/${encodeURIComponent(name)}`, {
-          method: "PUT",
-          body: JSON.stringify({ enabled }),
-        })
-      : req<Record<string, string>>("/mcp"),
+      ? req<Record<string, string>>(
+          `/mcp/${encodeURIComponent(name)}${workspace}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ enabled }),
+          },
+        )
+      : req<Record<string, string>>("/mcp" + workspace),
   models: () => req<string[]>("/models"),
   health: () => req<RuntimeStatus>("/health"),
   refreshRuntime: () =>
