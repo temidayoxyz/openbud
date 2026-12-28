@@ -56,7 +56,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "OpenBud ${{ github.ref_name }}"
           releaseBody: |
-            OpenBud ${{ github.ref_name }} — first stable release of the local-first persistent AI companion.
+            OpenBud ${{ github.ref_name }} — a local-first personal AI assistant.
 
             ## Install
             - Windows: OpenBud_*_x64-setup.exe (NSIS) or .msi
@@ -66,6 +66,8 @@ jobs:
             Install the pinned OpenCode runtime during setup or use your own CLI. Configure a provider before sending a task. OpenBud spawns and supervises its own opencode serve per workspace.
 
             ## Highlights
+            - Guided setup with user-created Buds, customizable portraits and model selection
+            - Searchable chat history, conversation export and interactive OpenCode questions
             - Durable, inspectable runs for every chat turn and routine execution
             - Streaming execution with visible progress; failures recorded truthfully, never faked
             - Real approval interrupts (pause, decide, resume) and ranked scoped memory with model-backed dreaming

@@ -4,6 +4,14 @@ All notable changes to OpenBud are documented here, following
 [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## 2.0.0 (unreleased)
+
+- Start with an empty workspace and create the first Bud during onboarding. Existing profiles and schedules are preserved.
+- Choose from 24 portraits and 12 colors, switch models, search chat history and export conversations.
+- Answer OpenCode questions in chat and approve individual tool calls.
+- Run routines independently of chat, recover queued work and review interrupted requests.
+- Enable preference learning, reminders, file triggers and desktop alerts per Bud.
+
 ## [1.0.0] - 2026-12-15
 
 First stable release. Since the audit-era prototype, OpenBud has been rebuilt around a
