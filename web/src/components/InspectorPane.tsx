@@ -12,8 +12,13 @@ interface Props {
   onRunRoutineNow: (id: string) => Promise<void>;
   onFireTrigger: (id: string) => Promise<void>;
   onCreateRoutine: (data: CreateRoutineData) => Promise<void>;
-  onCreateGoal: (data: { agentId: string; title: string; targetMetric: string }) => Promise<void>;
+  onCreateGoal: (data: {
+    agentId: string;
+    title: string;
+    targetMetric: string;
+  }) => Promise<void>;
   onUpdateGoalProgress: (goalId: string, progress: number) => Promise<void>;
+  onEdit: () => void;
   onClose: () => void;
 }
 
@@ -45,6 +50,7 @@ export function InspectorPane({
   onCreateRoutine,
   onCreateGoal,
   onUpdateGoalProgress,
+  onEdit,
   onClose,
 }: Props) {
   const [addingGoal, setAddingGoal] = useState(false);
@@ -53,7 +59,9 @@ export function InspectorPane({
 
   const [addingRoutine, setAddingRoutine] = useState(false);
   const [routineTitle, setRoutineTitle] = useState("");
-  const [routineKind, setRoutineKind] = useState<"interval" | "daily">("interval");
+  const [routineKind, setRoutineKind] = useState<"interval" | "daily">(
+    "interval",
+  );
   const [routineInterval, setRoutineInterval] = useState(3600);
   const [routineTime, setRoutineTime] = useState("08:00");
   const [routineTz, setRoutineTz] = useState("UTC");
@@ -101,7 +109,12 @@ export function InspectorPane({
   };
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-40 flex w-80 shrink-0 flex-col gap-5 overflow-y-auto border-l border-black/[0.06] bg-[#FAF9F7] p-4 lg:static lg:z-auto">
+    <aside
+      id="Bud-details"
+      tabIndex={-1}
+      aria-label="Bud details"
+      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-full shrink-0 flex-col gap-5 overflow-y-auto border-l border-black/[0.06] bg-shell p-4 lg:static lg:z-auto"
+    >
       <button
         onClick={onClose}
         className="self-end rounded-md p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 lg:hidden"
@@ -109,8 +122,13 @@ export function InspectorPane({
       >
         <X className="h-4 w-4" />
       </button>
-      {/* Agent's Screen / Runtime Preview */}
-      <div className="rounded-2xl border border-black/[0.07] bg-white p-3.5 shadow-xs">
+      <button
+        className="rounded-lg border border-black/10 bg-surface p-2 text-sm font-medium text-brand"
+        onClick={onEdit}
+      >
+        Edit Bud
+      </button>
+      <div className="rounded-xl border border-black/[0.07] bg-surface p-3.5 shadow-xs">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
             {agent.name}&apos;s Runtime
@@ -119,12 +137,17 @@ export function InspectorPane({
             className={`h-2 w-2 rounded-full ${
               runtime?.opencodeConnected ? "bg-emerald-500" : "bg-rose-400"
             }`}
-            aria-label={runtime?.opencodeConnected ? "OpenCode connected" : "OpenCode unreachable"}
+            role="img"
+            aria-label={
+              runtime?.opencodeConnected
+                ? "OpenCode connected"
+                : "OpenCode unreachable"
+            }
           />
         </div>
-        <div className="mt-2.5 space-y-1 rounded-xl border border-black/[0.04] bg-[#FAF9F7] p-3 font-mono text-[11px] text-neutral-600">
+        <div className="mt-2.5 space-y-1 rounded-xl border border-black/[0.04] bg-shell p-3 font-mono text-[11px] text-neutral-600">
           <div className="flex items-center gap-1.5 font-medium text-neutral-800">
-            <Terminal className="h-3.5 w-3.5 text-[#7C5CFF]" />
+            <Terminal className="h-3.5 w-3.5 text-brand" />
             <span>{runtime?.opencodeUrl ?? "http://127.0.0.1:4096"}</span>
           </div>
           <div className="truncate text-neutral-500">
@@ -136,7 +159,11 @@ export function InspectorPane({
           <div className="truncate text-neutral-500">
             workspace: {agent.workspacePath}
           </div>
-          {agent.model && <div className="truncate text-neutral-500">model: {agent.model}</div>}
+          {agent.model && (
+            <div className="truncate text-neutral-500">
+              model: {agent.model}
+            </div>
+          )}
         </div>
       </div>
 
@@ -159,7 +186,7 @@ export function InspectorPane({
         {addingGoal && (
           <form
             onSubmit={(e) => void submitGoal(e)}
-            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-white p-2.5"
+            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-surface p-2.5"
           >
             <input
               value={goalTitle}
@@ -177,7 +204,7 @@ export function InspectorPane({
             />
             <button
               type="submit"
-              className="w-full rounded-lg bg-[#171717] px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+              className="w-full rounded-lg bg-action px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
             >
               Add goal
             </button>
@@ -186,20 +213,26 @@ export function InspectorPane({
 
         <div className="space-y-2">
           {goals.length === 0 && (
-            <p className="px-1 text-xs text-neutral-400">No goals yet for this companion.</p>
+            <p className="px-1 text-xs text-neutral-400">
+              No goals yet for this Bud.
+            </p>
           )}
           {goals.map((g) => (
             <div
               key={g.id}
-              className="rounded-xl border border-black/[0.06] bg-white px-3 py-2.5 shadow-2xs"
+              className="rounded-xl border border-black/[0.06] bg-surface px-3 py-2.5 shadow-2xs"
             >
               <div className="flex items-start justify-between gap-2">
-                <p className="text-xs font-medium text-neutral-800">{g.title}</p>
+                <p className="text-xs font-medium text-neutral-800">
+                  {g.title}
+                </p>
                 <span className="shrink-0 text-[11px] font-medium text-neutral-500">
                   {g.progress}%
                 </span>
               </div>
-              <p className="mt-0.5 text-[11px] text-neutral-400">{g.targetMetric}</p>
+              <p className="mt-0.5 text-[11px] text-neutral-400">
+                {g.targetMetric}
+              </p>
               <div
                 className="mt-2 h-1.5 overflow-hidden rounded-full bg-black/[0.06]"
                 role="progressbar"
@@ -210,7 +243,9 @@ export function InspectorPane({
               >
                 <div
                   className="h-full rounded-full bg-[#7C5CFF] transition-all"
-                  style={{ width: `${Math.min(100, Math.max(0, g.progress))}%` }}
+                  style={{
+                    width: `${Math.min(100, Math.max(0, g.progress))}%`,
+                  }}
                 />
               </div>
               <label className="mt-2 flex items-center gap-2 text-[10px] text-neutral-400">
@@ -223,9 +258,15 @@ export function InspectorPane({
                   defaultValue={g.progress}
                   className="w-full accent-[#7C5CFF]"
                   aria-label={`Set progress for ${g.title}`}
-                  onMouseUp={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
-                  onTouchEnd={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
-                  onBlur={(e) => commitProgress(g.id, Number(e.currentTarget.value))}
+                  onMouseUp={(e) =>
+                    commitProgress(g.id, Number(e.currentTarget.value))
+                  }
+                  onTouchEnd={(e) =>
+                    commitProgress(g.id, Number(e.currentTarget.value))
+                  }
+                  onBlur={(e) =>
+                    commitProgress(g.id, Number(e.currentTarget.value))
+                  }
                 />
               </label>
             </div>
@@ -252,7 +293,7 @@ export function InspectorPane({
         {addingRoutine && (
           <form
             onSubmit={(e) => void submitRoutine(e)}
-            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-white p-2.5"
+            className="mb-2 space-y-1.5 rounded-xl border border-black/[0.08] bg-surface p-2.5"
           >
             <input
               value={routineTitle}
@@ -263,9 +304,11 @@ export function InspectorPane({
             />
             <select
               value={routineKind}
-              onChange={(e) => setRoutineKind(e.target.value as "interval" | "daily")}
+              onChange={(e) =>
+                setRoutineKind(e.target.value as "interval" | "daily")
+              }
               aria-label="Schedule type"
-              className="w-full rounded-lg border border-black/10 bg-white px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
+              className="w-full rounded-lg border border-black/10 bg-surface px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             >
               <option value="interval">Repeat every interval</option>
               <option value="daily">Daily at a time</option>
@@ -311,14 +354,14 @@ export function InspectorPane({
             <textarea
               value={routinePrompt}
               onChange={(e) => setRoutinePrompt(e.target.value)}
-              placeholder="What should the companion do on each run?"
+              placeholder="What should the Bud do on each run?"
               aria-label="Routine prompt"
               rows={3}
               className="w-full rounded-lg border border-black/10 px-2 py-1.5 text-xs focus:border-black/25 focus:outline-none"
             />
             <button
               type="submit"
-              className="w-full rounded-lg bg-[#171717] px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+              className="w-full rounded-lg bg-action px-2 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
             >
               Add routine
             </button>
@@ -328,20 +371,22 @@ export function InspectorPane({
         <div className="space-y-2">
           {routines.length === 0 && (
             <p className="px-1 text-xs text-neutral-400">
-              No routines yet. Scheduled work runs even when this window is closed (as long as
-              the app process is alive).
+              No routines yet. Scheduled work runs even when this window is
+              closed (as long as the app process is alive).
             </p>
           )}
           {routines.map((r) => (
             <div
               key={r.id}
-              className={`rounded-xl border border-black/[0.06] bg-white px-3 py-2.5 shadow-2xs ${
+              className={`rounded-xl border border-black/[0.06] bg-surface px-3 py-2.5 shadow-2xs ${
                 r.enabled ? "" : "opacity-60"
               }`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-neutral-800">{r.title}</p>
+                  <p className="truncate text-xs font-medium text-neutral-800">
+                    {r.title}
+                  </p>
                   <p className="mt-0.5 flex items-center gap-1 text-[11px] text-neutral-400">
                     <Clock className="h-3 w-3" />
                     {r.scheduleLabel} · next {formatWhen(r.nextRunAt)}

@@ -1,13 +1,8 @@
 # OpenBud
 
-A local-first **persistent AI companion** built in **Rust** on top of the **OpenCode**
-runtime (`opencode serve`), available both as a single-binary **local web app** and a
-**Tauri v2 desktop app**.
+OpenBud is a local-first personal assistant built with Rust, React and OpenCode. Start with an empty workspace. Create your own Bud, choose its model and appearance, and decide which recurring work to enable.
 
-OpenBud is the product layer — identity, memory, scheduling, approvals, and visibility —
-while OpenCode is the execution engine that actually runs models and tools. Every unit of
-work (a chat turn, a scheduled routine, a triggered job) is a **durable run**: persisted,
-streamed live, interruptible by approvals, and recovered honestly after restarts.
+[Architecture](ARCHITECTURE.md) · [Audit](AUDIT.md) · [Design](DESIGN.md) · [Implementation and QA](IMPLEMENTATION.md)
 
 [![CI](https://github.com/temidayoxyz/openbud/actions/workflows/ci.yml/badge.svg)](https://github.com/temidayoxyz/openbud/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/temidayoxyz/openbud)](https://github.com/temidayoxyz/openbud/releases)
@@ -62,26 +57,25 @@ openbud (Cargo workspace)
   closed** on database errors. Manually started conversations keep working; in-flight
   turns finish (the switch gates new autonomous starts, it does not force-kill runs).
 - OpenCode servers spawned by OpenBud each get their own random password; file/memory
-  writes are allowlisted; Tauri ships a restrictive CSP.
+  writes by the memory API are restricted to four files per scope. OpenCode tools use their own permission rules. A workspace is not a sandbox.
 
 ## Install
 
-Desktop installers for Windows, Linux, and macOS are attached to each
-[GitHub Release](https://github.com/temidayoxyz/openbud/releases):
+Check published versions and available desktop installers on the
+[GitHub Releases page](https://github.com/temidayoxyz/openbud/releases):
 
 - **Windows**: `OpenBud_*_x64-setup.exe` (NSIS) or `.msi`
 - **macOS**: `OpenBud_*.dmg` (unsigned — right-click → Open on first launch)
 - **Linux**: `OpenBud_*.AppImage` or `.deb`
 
-You also need the [OpenCode CLI](https://opencode.ai) installed and authenticated
+For model execution install the [OpenCode CLI](https://opencode.ai/docs/) and configure a provider
 (`opencode --version` should work). OpenBud spawns and supervises its own
 `opencode serve` per workspace — you never run it manually. Prefer building from
 source? See Quick start below.
 
 ## Quick start
 
-Prerequisites: Rust (stable), Node.js + pnpm, and the OpenCode CLI installed and
-authenticated (`opencode --version` should work; free models work out of the box).
+Use current stable Rust (1.89 or later), Node 24 and pnpm 10. The release smoke test used OpenCode 1.19.6. Some providers require `opencode auth login`. You can create a Bud offline.
 
 ```powershell
 # 1. Build the frontend (embedded into the server binary)
@@ -95,13 +89,25 @@ cargo run -p openbud-server
 # Open http://127.0.0.1:4098
 ```
 
-Configuration (environment variables):
+### First launch
+
+1. Open the local app and choose **Continue**. Check the OpenCode connection. Choose a model you have permission to use, or use the configured default. Model discovery does not verify your provider credentials.
+2. Choose **Set up my Bud** or **Continue offline**. Pick an avatar and color, enter a name and role, and review the workspace and model. The default web workspace is the directory from which you started the server.
+3. Leave the first task blank for an empty chat. **Create Bud and start task** submits the text to OpenCode immediately. **Edit Bud** in the inspector changes an idle profile.
+4. Use Memory to inspect shared and private files. Open the inspector to add a goal or a routine. Check Runs for results or interruption details. Settings lists configured MCP services for the default workspace and lets you connect or disconnect them.
+5. Keep the server running for scheduled work. For an unattended host run the release binary as an unprivileged user with a fixed working directory, persistent data folder and provider configuration. Allow one process per data directory. Do not publish port 4098.
+
+Upgrading preserves all records, including pre-existing demo data. Check old schedules before starting an upgraded installation. To try onboarding without touching your data, point `OPENBUD_DATA_DIR` at a new folder. Back up the original directory with OpenBud stopped.
+
+### Configuration
+
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPENBUD_PORT` | `4098` | HTTP API/UI port |
 | `OPENCODE_PORT` | `4096` | Port of the default-workspace OpenCode server (pool allocates upward) |
 | `OPENBUD_DATA_DIR` | `./.openbud` | Database, memory, token file, OpenCode logs |
+| `OPENBUD_MODEL` | Server default | Fallback provider/model for Buds without a pinned model |
 | `OPENCODE_BIN` | *(auto-resolved)* | Explicit path to the `opencode` executable |
 
 ### Desktop app (Tauri)
@@ -112,11 +118,7 @@ cargo tauri dev      # development
 cargo tauri build    # production bundles
 ```
 
-The desktop app runs the **same server core** and deliberately uses the **same data
-directory** as the web binary (`OPENBUD_DATA_DIR` or `./.openbud` relative to launch
-directory) — there is only ever one database and one memory store. Closing the window
-to the tray keeps background routines running; **Quit** exits cleanly and stops the
-managed OpenCode servers.
+Install Tauri v2 CLI and its platform build prerequisites first. Desktop uses an explicit `OPENBUD_DATA_DIR`, then an existing `./.openbud/openbud.db`, otherwise the platform app data directory with a dedicated workspace. Set an absolute data path to share a database between modes and stop the other process first. Closing the main window hides it to the tray. Quit stops the runtime. Validate native behavior on your platform.
 
 ### Frontend development
 
@@ -135,18 +137,22 @@ pnpm dev    # Vite on http://127.0.0.1:5173, /api proxied to :4098
 
 ## Development
 
-```powershell
+Build the web assets before Cargo. From the repository root run the following checks.
+
+```sh
+pnpm --dir web test
+pnpm --dir web build
 cargo fmt --check
-cargo clippy --all-targets
-cargo test            # unit + hermetic fake-OpenCode streaming integration tests
-cd web; pnpm test     # ChatThread component tests (vitest + jsdom)
-cd web; pnpm build    # tsc + vite production build
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+# Linux, Python 3.11+, real OpenCode CLI and a loopback test model
+OPENCODE_BIN="$(command -v opencode)" python3 qa/runtime_smoke.py
+# Requires native desktop development libraries
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
-Tests never touch your real `.openbud/` data: Rust tests use temp dirs and a fake
-OpenCode v2 server over loopback TCP; live acceptance tests ran against temp data dirs
-with the real installed OpenCode (see `IMPLEMENTATION_CHECKLIST.md`).
+The acceptance script creates temporary configuration and data, restarts the actual server and waits for a 60-second routine. Use an isolated test machine. It is a contract test, not a benchmark of model intelligence.
 
 ## Honest limitations
 

@@ -30,12 +30,22 @@ impl OpenCodeEvent {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingSession;
+impl std::fmt::Display for MissingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenCode session not found")
+    }
+}
+impl std::error::Error for MissingSession {}
+
 #[derive(Clone)]
 pub struct OpenCodeClient {
     base_url: String,
     http: Client,
     child: Arc<Mutex<Option<Child>>>,
     allow_spawn: bool,
+    starting: Arc<tokio::sync::Mutex<()>>,
     log_path: Option<PathBuf>,
     /// Per-client server password: handed to spawned servers via
     /// OPENCODE_SERVER_PASSWORD and sent as HTTP Basic auth on requests.
@@ -54,6 +64,7 @@ impl OpenCodeClient {
             default_headers.insert(reqwest::header::AUTHORIZATION, value);
         }
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
             .default_headers(default_headers)
             .build()
@@ -63,6 +74,7 @@ impl OpenCodeClient {
             http,
             child: Arc::new(Mutex::new(None)),
             allow_spawn,
+            starting: Arc::new(tokio::sync::Mutex::new(())),
             log_path: None,
             password,
         }
@@ -80,6 +92,7 @@ impl OpenCodeClient {
 
     /// Checks whether `opencode serve` is reachable. If not, attempts to spawn it locally.
     pub async fn ensure_running(&self, port: u16, workspace_dir: &str) -> (bool, Option<String>) {
+        let _starting = self.starting.lock().await;
         if self.health_check().await {
             return (true, None);
         }
@@ -174,43 +187,36 @@ impl OpenCodeClient {
     }
 
     pub async fn health_check(&self) -> bool {
-        let candidates = [
-            format!("{}/api/info", self.base_url),
-            format!("{}/global/health", self.base_url),
-        ];
-        for url in candidates {
-            if let Ok(resp) = self
+        self.info_version().await.is_some()
+    }
+
+    pub async fn info_version(&self) -> Option<String> {
+        // Some releases serve the HTML app with status 200 on unknown routes.
+        for path in ["/global/health", "/api/info"] {
+            let Ok(response) = self
                 .http
-                .get(&url)
+                .get(format!("{}{path}", self.base_url))
                 .timeout(Duration::from_secs(2))
                 .send()
                 .await
-            {
-                if resp.status().is_success() {
-                    return true;
-                }
+            else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(body) = response.json::<Value>().await else {
+                continue;
+            };
+            let info = body.get("data").unwrap_or(&body);
+            if info.get("healthy").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            if let Some(version) = info.get("version").and_then(Value::as_str) {
+                return Some(version.to_owned());
             }
         }
-        false
-    }
-
-    /// `GET /api/info` — the server's version string, when it reports one.
-    pub async fn info_version(&self) -> Option<String> {
-        let resp = self
-            .http
-            .get(format!("{}/api/info", self.base_url))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: Value = resp.json().await.ok()?;
-        let inner = body.get("data").cloned().unwrap_or(body);
-        inner
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+        None
     }
 
     /// `POST /api/session` pinned to a workspace directory; returns the id.
@@ -246,9 +252,12 @@ impl OpenCodeClient {
         let resp = self
             .http
             .post(&url)
-            .json(&json!({ "text": text }))
+            .json(&json!({ "prompt": { "text": text } }))
             .send()
             .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(MissingSession.into());
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("OpenCode prompt returned {}", resp.status()));
         }
@@ -278,6 +287,37 @@ impl OpenCodeClient {
             .await;
     }
 
+    pub async fn prepare_model(&self, session_id: &str, configured: Option<&str>) -> Result<()> {
+        let mut models = self.available_models().await?;
+        let fallback = std::env::var("OPENBUD_MODEL").ok();
+        if let Some(model) = configured
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (provider, id) = model.split_once('/').unwrap_or(("opencode", model));
+            let key = format!("{provider}/{id}");
+            for delay in [500, 1500] {
+                if models.contains(&key) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                models = self.available_models().await?;
+            }
+            anyhow::ensure!(
+                models.contains(&key),
+                "Model {model} is unavailable in OpenCode. Check the provider and model ID."
+            );
+            return self.set_model(session_id, id, provider).await;
+        }
+        // A prompt may be admitted but never generate a step without a model.
+        if models.is_empty() {
+            bail!("OpenCode reports no models. Configure a provider and set OPENBUD_MODEL=provider/model or select a companion model.");
+        }
+        Ok(())
+    }
+
     /// `POST /api/session/{id}/model` — pin a model as `{id, providerID}`.
     pub async fn set_model(
         &self,
@@ -294,6 +334,9 @@ impl OpenCodeClient {
             .json(&json!({ "model": { "id": model_id, "providerID": provider_id } }))
             .send()
             .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(MissingSession.into());
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("OpenCode set_model returned {}", resp.status()));
         }
@@ -315,7 +358,7 @@ impl OpenCodeClient {
                 "{}/api/session/{}/permission/{}/reply",
                 self.base_url, session_id, request_id
             ))
-            .json(&json!({ "decision": decision }))
+            .json(&json!({ "reply": decision }))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -325,6 +368,68 @@ impl OpenCodeClient {
             ));
         }
         Ok(())
+    }
+
+    pub async fn mcp_status(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let raw: Value = self
+            .http
+            .get(format!("{}/mcp", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let servers = raw
+            .as_object()
+            .ok_or_else(|| anyhow!("Unsupported MCP status response"))?;
+        servers
+            .iter()
+            .map(|(id, entry)| {
+                let state = entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("Missing MCP server status"))?;
+                Ok((id.clone(), state.to_owned()))
+            })
+            .collect()
+    }
+
+    pub async fn set_mcp(&self, id: &str, enabled: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.mcp_status().await?.contains_key(id),
+            "Unknown MCP server"
+        );
+        let mut url = reqwest::Url::parse(&self.base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("Invalid server URL"))?
+            .extend(["mcp", id, if enabled { "connect" } else { "disconnect" }]);
+        self.http.post(url).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    // Provider discovery can return a partial first page. Only expose IDs.
+    pub async fn available_models(&self) -> Result<Vec<String>> {
+        let mut previous = Vec::new();
+        for delay in [0, 500, 1000, 1500, 2500] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let models: Vec<_> = self
+                .list_models()
+                .await?
+                .iter()
+                .filter_map(|m| {
+                    Some(format!(
+                        "{}/{}",
+                        m.get("providerID")?.as_str()?,
+                        m.get("id")?.as_str()?
+                    ))
+                })
+                .collect();
+            if !models.is_empty() && previous == models {
+                return Ok(models);
+            }
+            previous = models;
+        }
+        Ok(previous)
     }
 
     /// `GET /api/model` — catalogue entries (bare array or `{data}` envelope).
@@ -353,6 +458,7 @@ impl OpenCodeClient {
         let resp = self
             .http
             .get(format!("{}/api/event", self.base_url))
+            .timeout(Duration::from_secs(7500))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -361,12 +467,18 @@ impl OpenCodeClient {
         let (tx, rx) = mpsc::channel(512);
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
-            while let Some(chunk) = stream.next().await {
-                let Ok(bytes) = chunk else { break };
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(idx) = buf.find('\n') {
-                    let line: String = buf.drain(..=idx).collect();
+            let mut buf = Vec::new();
+            loop {
+                let chunk = tokio::select! {
+                    _ = tx.closed() => return,
+                    chunk = stream.next() => chunk,
+                };
+                let Some(Ok(bytes)) = chunk else { break };
+                buf.extend_from_slice(&bytes);
+                while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
+                    let Ok(line) = String::from_utf8(buf.drain(..=idx).collect()) else {
+                        return;
+                    };
                     let Some(data) = line.trim().strip_prefix("data:") else {
                         continue;
                     };
@@ -382,6 +494,9 @@ impl OpenCodeClient {
                     if tx.send(OpenCodeEvent { event_type, data }).await.is_err() {
                         return;
                     }
+                }
+                if buf.len() > 8 * 1024 * 1024 {
+                    return;
                 }
             }
         });
@@ -416,6 +531,8 @@ fn resolve_opencode_program() -> (String, Vec<String>) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            #[cfg(unix)]
+            candidates.push(dir.join("opencode"));
             candidates.push(dir.join("opencode.exe"));
             candidates.push(dir.join("opencode.cmd"));
             candidates.push(dir.join("opencode.bat"));
@@ -428,6 +545,8 @@ fn resolve_opencode_program() -> (String, Vec<String>) {
         candidates.push(npm.join("opencode.bat"));
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        #[cfg(unix)]
+        candidates.push(PathBuf::from(&home).join(".opencode/bin/opencode"));
         candidates.push(
             PathBuf::from(&home)
                 .join(".opencode")

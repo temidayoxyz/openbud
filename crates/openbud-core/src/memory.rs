@@ -2,7 +2,9 @@ use crate::models::MemoryFile;
 use anyhow::{bail, Result};
 use chrono::Utc;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const ALLOWED_MEMORY_FILES: &[&str] = &["profile.md", "goals.md", "projects.md", "learnings.md"];
 /// Hard cap on injected memory context per prompt (ranked sections).
@@ -21,6 +23,7 @@ const RECENT_BONUS_DAYS: i64 = 7;
 #[derive(Clone)]
 pub struct MemoryStore {
     dir: PathBuf,
+    writes: Arc<Mutex<()>>,
 }
 
 struct Section {
@@ -36,29 +39,20 @@ struct Section {
 impl MemoryStore {
     pub fn new(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let store = Self { dir };
+        let store = Self {
+            dir,
+            writes: Arc::default(),
+        };
         store.ensure_defaults_in(&store.dir.clone())?;
         Ok(store)
     }
 
     fn ensure_defaults_in(&self, dir: &Path) -> Result<()> {
         let defaults = [
-            (
-                "profile.md",
-                "# User Profile & Preferences\n\n- Communication style: Concise, direct, high-signal.\n- Environment: Local-first machine.\n",
-            ),
-            (
-                "goals.md",
-                "# Persistent Goals\n\n- Keep daily priorities clear and actionable.\n- Maintain healthy local repositories and clean test suites.\n",
-            ),
-            (
-                "projects.md",
-                "# Active Projects\n\n- **OpenBud**: Local-first persistent agent companion built in Rust on top of OpenCode.\n",
-            ),
-            (
-                "learnings.md",
-                "# Dreaming & Consolidated Learnings\n\n_Periodic background consolidation distills recent conversations, feedback, and outcomes here._\n",
-            ),
+            ("profile.md", "# User Profile & Preferences\n"),
+            ("goals.md", "# Persistent Goals\n"),
+            ("projects.md", "# Active Projects\n"),
+            ("learnings.md", "# Dreaming & Consolidated Learnings\n"),
         ];
 
         for (name, content) in defaults {
@@ -101,7 +95,7 @@ impl MemoryStore {
         let mut files = Vec::new();
         for &name in ALLOWED_MEMORY_FILES {
             let path = dir.join(name);
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let content = std::fs::read_to_string(&path)?;
             files.push(MemoryFile {
                 name: name.to_string(),
                 content,
@@ -114,12 +108,34 @@ impl MemoryStore {
     }
 
     pub fn write(&self, name: &str, content: &str, agent_id: Option<&str>) -> Result<MemoryFile> {
+        let _guard = self.writes.lock().unwrap();
+        self.replace_file(name, content, agent_id)
+    }
+
+    fn replace_file(
+        &self,
+        name: &str,
+        content: &str,
+        agent_id: Option<&str>,
+    ) -> Result<MemoryFile> {
         if !ALLOWED_MEMORY_FILES.contains(&name) {
             bail!("Unsupported memory file: {}", name);
         }
         let dir = self.scope_dir(agent_id)?;
         let path = dir.join(name);
-        std::fs::write(&path, content)?;
+        // Write beside the target so rename is atomic on the same filesystem.
+        let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| -> std::io::Result<()> {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(tmp);
+            return Err(error.into());
+        }
         Ok(MemoryFile {
             name: name.to_string(),
             content: content.to_string(),
@@ -159,7 +175,9 @@ impl MemoryStore {
         heading: &str,
         body: &str,
     ) -> Result<MemoryFile> {
-        let existing = self.read_file(Some(agent_id), "learnings.md");
+        let _guard = self.writes.lock().unwrap();
+        let existing =
+            std::fs::read_to_string(self.scope_dir(Some(agent_id))?.join("learnings.md"))?;
         let mut combined = existing.trim_end().to_string();
         if !combined.is_empty() {
             combined.push_str("\n\n");
@@ -171,7 +189,7 @@ impl MemoryStore {
                 None => break,
             }
         }
-        self.write("learnings.md", &combined, Some(agent_id))
+        self.replace_file("learnings.md", &combined, Some(agent_id))
     }
 
     /// Ranked, bounded context assembly for one agent: agent-scoped sections

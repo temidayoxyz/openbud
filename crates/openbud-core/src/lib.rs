@@ -30,6 +30,7 @@ struct TurnContext<'a> {
 
 #[derive(Clone)]
 pub struct OpenBudEngine {
+    _owner: Arc<std::fs::File>,
     pub db: Database,
     pub memory: MemoryStore,
     pub opencode: OpenCodeClient,
@@ -62,6 +63,15 @@ impl OpenBudEngine {
         allow_spawn: bool,
     ) -> Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
+        let owner = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data_dir.join("engine.lock"))?;
+        owner.try_lock().map_err(|e| {
+            anyhow!("Cannot claim OpenBud data directory. Check for another running instance: {e}")
+        })?;
         let db = Database::open(&data_dir.join("openbud.db"))?;
         let memory = MemoryStore::new(data_dir.join("memory"))?;
         let opencode_url = format!("http://127.0.0.1:{}", opencode_port);
@@ -69,7 +79,7 @@ impl OpenBudEngine {
         opencode.set_log_path(data_dir.join("opencode.log"));
         let (events, _) = broadcast::channel(256);
 
-        let paused = db.is_kill_switch_paused().unwrap_or(false);
+        let paused = db.is_kill_switch_paused().unwrap_or(true);
         let workspace_str = workspace_dir.to_string_lossy().to_string();
 
         let status = RuntimeStatus {
@@ -83,6 +93,7 @@ impl OpenBudEngine {
         };
 
         let engine = Self {
+            _owner: Arc::new(owner),
             db,
             memory,
             opencode: opencode.clone(),
@@ -100,7 +111,7 @@ impl OpenBudEngine {
         };
 
         engine.refresh_runtime_status().await;
-        engine.reconcile_on_boot();
+        engine.reconcile_on_boot()?;
         Ok(engine)
     }
 
@@ -108,14 +119,27 @@ impl OpenBudEngine {
     /// handler) must invoke this on every exit path.
     pub fn shutdown(&self) {
         self.opencode.shutdown();
+        if let Ok(pool) = self.pool.try_lock() {
+            for (client, _) in pool.values() {
+                client.shutdown();
+            }
+        }
     }
 
     /// Boot recovery: runs left queued/running/waiting by a previous process
     /// were interrupted — mark them truthfully instead of pretending, and
     /// reset agent statuses that may claim work is in flight.
-    fn reconcile_on_boot(&self) {
-        let stale = self.db.interrupt_stale_runs().unwrap_or_default();
-        let _ = self.db.reset_stale_agent_statuses();
+    fn reconcile_on_boot(&self) -> Result<()> {
+        let stale = self.db.interrupt_stale_runs()?;
+        self.db.reset_stale_agent_statuses()?;
+        for approval in self
+            .db
+            .list_pending_approvals_before(&Utc::now().to_rfc3339())?
+        {
+            if approval.payload.get("permission_request_id").is_some() {
+                self.db.resolve_approval(&approval.id, "expired")?;
+            }
+        }
         if !stale.is_empty() {
             if let Ok(audit) = self.db.add_audit(
                 None,
@@ -129,6 +153,7 @@ impl OpenBudEngine {
                 let _ = self.events.send(ServerEvent::AuditLogged(audit));
             }
         }
+        Ok(())
     }
 
     pub async fn refresh_runtime_status(&self) -> RuntimeStatus {
@@ -140,7 +165,7 @@ impl OpenBudEngine {
             .opencode
             .ensure_running(self.opencode_port, &workspace_dir)
             .await;
-        let paused = self.db.is_kill_switch_paused().unwrap_or(false);
+        let paused = self.db.is_kill_switch_paused().unwrap_or(true);
         let version = if connected {
             self.opencode.info_version().await
         } else {
@@ -192,6 +217,7 @@ impl OpenBudEngine {
             .get_agent(agent_id)?
             .ok_or_else(|| anyhow!("Agent not found: {}", agent_id))?;
 
+        anyhow::ensure!(!req.content.trim().is_empty(), "Enter a message");
         let user_msg = self
             .db
             .add_message(agent_id, "user", &req.content, None, None)?;
@@ -261,8 +287,8 @@ impl OpenBudEngine {
             Err(_) => String::new(),
         };
         format!(
-            "{}\n\n{}\n{}\n\n{}",
-            agent.system_prompt, memory_context, goals_block, task_block
+            "Your name is {}. Your role: {}.\n{}\n\n{}\n{}\n\n{}",
+            agent.name, agent.role, agent.system_prompt, memory_context, goals_block, task_block
         )
     }
 
@@ -343,6 +369,9 @@ impl OpenBudEngine {
         let Some(run) = self.db.get_run(&run_id).ok().flatten() else {
             return;
         };
+        // Read the session only after the preceding turn has committed it.
+        let lock = self.agent_lock(&run.agent_id).await;
+        let _guard = lock.lock().await;
         let Some(agent) = self.db.get_agent(&run.agent_id).ok().flatten() else {
             let e = anyhow!("Agent not found: {}", run.agent_id);
             if let Some(updated) = self
@@ -357,11 +386,9 @@ impl OpenBudEngine {
             return;
         };
 
-        // Serialize execution per agent: queued runs wait here.
-        let lock = self.agent_lock(&agent.id).await;
-        let _guard = lock.lock().await;
-
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst)
+            || (run.routine_id.is_some() && self.db.is_kill_switch_paused().unwrap_or(true))
+        {
             self.finish_run_cancelled(&run, &agent, &job);
             self.run_cancels.lock().await.remove(&run_id);
             return;
@@ -421,8 +448,12 @@ impl OpenBudEngine {
             ));
         }
 
-        let mut reused_existing = agent.opencode_session_id.is_some();
-        let mut session_id = match agent.opencode_session_id.clone() {
+        // Background jobs must never append their instructions to the
+        // personal chat, or inherit unrelated chat-only context.
+        let personal = run.routine_id.is_none();
+        let existing = agent.opencode_session_id.clone().filter(|_| personal);
+        let mut reused_existing = existing.is_some();
+        let mut session_id = match existing {
             Some(s) => s,
             None => client
                 .create_session(&workspace_key)
@@ -441,16 +472,9 @@ impl OpenBudEngine {
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 0..2 {
             let step: Result<()> = async {
-                if let Some(model) = agent.model.as_deref().filter(|m| !m.trim().is_empty()) {
-                    let (provider, model_id) = match model.split_once('/') {
-                        Some((p, m)) => (p.to_string(), m.to_string()),
-                        None => ("opencode".to_string(), model.to_string()),
-                    };
-                    client
-                        .set_model(&session_id, &model_id, &provider)
-                        .await
-                        .map_err(|e| anyhow!("Failed to pin model {model}: {e}"))?;
-                }
+                client
+                    .prepare_model(&session_id, agent.model.as_deref())
+                    .await?;
                 client
                     .prompt_async(&session_id, prompt)
                     .await
@@ -463,7 +487,10 @@ impl OpenBudEngine {
                     break;
                 }
                 Err(e) => {
-                    if reused_existing && attempt == 0 {
+                    if reused_existing
+                        && attempt == 0
+                        && e.downcast_ref::<opencode::MissingSession>().is_some()
+                    {
                         let _ = self.db.clear_agent_session(&agent.id);
                         session_id = client.create_session(&workspace_key).await.map_err(|e2| {
                             anyhow!(
@@ -491,7 +518,7 @@ impl OpenBudEngine {
             serde_json::json!({ "phase": "prompted", "sessionId": session_id }),
         );
 
-        let text = self
+        let result = self
             .collect_turn_text(
                 &client,
                 &session_id,
@@ -502,8 +529,11 @@ impl OpenBudEngine {
                 cancel,
                 Instant::now() + Duration::from_secs(7200),
             )
-            .await?;
-        Ok((text, Some(session_id)))
+            .await;
+        if !personal {
+            client.delete_session(&session_id).await;
+        }
+        Ok((result?, Some(session_id)))
     }
 
     /// Consume one session's event stream until a terminal execution event,
@@ -530,11 +560,18 @@ impl OpenBudEngine {
                 }
             };
         }
+        let startup_deadline = Instant::now() + Duration::from_secs(120);
+        let mut started = false;
+        let mut text_ids = HashMap::new();
         let mut text_by_ordinal: BTreeMap<i64, String> = BTreeMap::new();
         loop {
             if cancel.load(Ordering::SeqCst) {
                 client.interrupt(session_id).await;
                 return Err(anyhow!("Run cancelled by user"));
+            }
+            if !started && Instant::now() > startup_deadline {
+                client.interrupt(session_id).await;
+                return Err(anyhow!("No model step started within two minutes. Check the OpenCode provider and selected model before retrying."));
             }
             if Instant::now() > deadline {
                 client.interrupt(session_id).await;
@@ -542,7 +579,10 @@ impl OpenBudEngine {
                     "Run exceeded the 2-hour execution ceiling and was interrupted"
                 ));
             }
-            let ev = match events.recv().await {
+            let Ok(next) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await else {
+                continue;
+            };
+            let ev = match next {
                 Some(ev) => ev,
                 None => {
                     return Err(anyhow!(
@@ -550,19 +590,58 @@ impl OpenBudEngine {
                     ))
                 }
             };
-            let et = ev.event_type.as_str();
+            if ev.session_id() != Some(session_id) {
+                continue;
+            }
+            // OpenCode 1.19 uses session.next.* with text IDs. Preserve
+            // compatibility with ordinal-based execution events.
+            let normalized = ev.event_type.replacen("session.next.", "session.", 1);
+            let et = match normalized.as_str() {
+                "session.step.ended" if ev.event_type.starts_with("session.next.") => {
+                    match ev.data.get("finish").and_then(|v| v.as_str()) {
+                        Some("stop" | "end_turn") => {
+                            record!("step", trunc_payload(&ev.data));
+                            "session.execution.succeeded"
+                        }
+                        Some("length" | "content-filter" | "error") => {
+                            return Err(anyhow!(
+                                "Model stopped before finishing: {}",
+                                ev.data["finish"]
+                            ))
+                        }
+                        _ => "session.step.ended",
+                    }
+                }
+                "session.status"
+                    if ev.data.pointer("/status/type").and_then(|v| v.as_str()) == Some("idle") =>
+                {
+                    "session.idle"
+                }
+                other => other,
+            };
+            if et.starts_with("session.step.")
+                || et.starts_with("session.text.")
+                || et.contains("permission")
+                || et.contains("tool")
+            {
+                started = true;
+            }
+            let ordinal = if let Some(id) = ev.data.get("textID").and_then(|v| v.as_str()) {
+                let index = text_ids.len() as i64;
+                *text_ids.entry(id.to_owned()).or_insert(index)
+            } else {
+                ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0)
+            };
 
             // Permission requests first: their session id may live inside
             // the request envelope rather than at the top level.
             if matches!(
                 et,
-                "permission.asked" | "session.permission.asked" | "permission.requested"
+                "permission.v2.asked"
+                    | "permission.asked"
+                    | "session.permission.asked"
+                    | "permission.requested"
             ) {
-                if let Some(sid) = ev.session_id() {
-                    if sid != session_id {
-                        continue;
-                    }
-                }
                 match run {
                     Some(run) => {
                         self.handle_permission_event(
@@ -587,15 +666,8 @@ impl OpenBudEngine {
                 continue;
             }
 
-            if let Some(sid) = ev.session_id() {
-                if sid != session_id {
-                    continue;
-                }
-            }
-
             match et {
                 "session.text.delta" => {
-                    let ordinal = ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
                     let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                     text_by_ordinal.entry(ordinal).or_default().push_str(delta);
                     record!(
@@ -604,16 +676,15 @@ impl OpenBudEngine {
                     );
                 }
                 "session.text.ended" => {
-                    let ordinal = ev.data.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(0);
                     if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
                         text_by_ordinal.insert(ordinal, t.to_string());
                     }
                 }
-                "session.reasoning.delta" | "session.thinking.delta" => {
-                    let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
-                    record!("reasoning", serde_json::json!({ "delta": delta }));
-                }
-                "session.execution.succeeded" => {
+                "session.prompted"
+                | "session.prompt.admitted"
+                | "session.reasoning.delta"
+                | "session.thinking.delta" => {}
+                "session.idle" | "session.execution.succeeded" => {
                     let text = text_by_ordinal
                         .into_values()
                         .filter(|t| !t.trim().is_empty())
@@ -624,7 +695,8 @@ impl OpenBudEngine {
                     }
                     return Ok(text);
                 }
-                "session.execution.failed"
+                "session.step.failed"
+                | "session.execution.failed"
                 | "session.error"
                 | "session.execution.aborted"
                 | "session.execution.interrupted" => {
@@ -681,10 +753,12 @@ impl OpenBudEngine {
         }
         let permission = request
             .get("permission")
+            .or_else(|| request.get("action"))
             .and_then(|v| v.as_str())
             .unwrap_or("tool");
         let patterns: Vec<String> = request
             .get("patterns")
+            .or_else(|| request.get("resources"))
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
@@ -760,6 +834,9 @@ impl OpenBudEngine {
 
         loop {
             if cancel.load(Ordering::SeqCst) {
+                if let Ok(Some(updated)) = self.db.resolve_approval(&approval.id, "expired") {
+                    let _ = self.events.send(ServerEvent::ApprovalUpdated(updated));
+                }
                 let _ = client
                     .reply_permission(session_id, &request_id, "reject")
                     .await;
@@ -1019,7 +1096,7 @@ impl OpenBudEngine {
             .update_agent_runtime(
                 &agent.id,
                 "idle",
-                session_id,
+                session_id.filter(|_| run.routine_id.is_none()),
                 Some(&truncate_preview(text)),
                 unread,
             )
@@ -1219,13 +1296,13 @@ impl OpenBudEngine {
             .get_routine(routine_id)?
             .ok_or_else(|| anyhow!("Routine not found: {}", routine_id))?;
 
-        if self.db.is_kill_switch_paused().unwrap_or(false) {
+        if self.db.is_kill_switch_paused().unwrap_or(true) {
             return Err(anyhow!(
                 "Kill switch is active; resume OpenBud before running routines."
             ));
         }
 
-        if self.db.has_active_routine_run(&routine.id).unwrap_or(false) {
+        if self.db.has_active_routine_run(&routine.id)? {
             return Err(anyhow!(
                 "Routine '{}' already has an active run",
                 routine.title
@@ -1390,6 +1467,9 @@ impl OpenBudEngine {
             .await
             .map_err(|e| anyhow!("Failed to create consolidation session: {e}"))?;
         let outcome = async {
+            client
+                .prepare_model(&session_id, agent.model.as_deref())
+                .await?;
             let mut events = client
                 .events_stream()
                 .await
@@ -1510,7 +1590,8 @@ mod tests {
         .unwrap();
 
         let agents = engine.db.list_agents().unwrap();
-        assert_eq!(agents.len(), 4);
+        assert!(agents.is_empty());
+        engine.db.install_test_agents();
 
         let files = engine.memory.list().unwrap();
         assert_eq!(files.len(), 4);
@@ -1529,6 +1610,7 @@ mod tests {
                 OpenBudEngine::init_inner(data.clone(), tmp.path().to_path_buf(), 49998, false)
                     .await
                     .unwrap();
+            engine.db.install_test_agents();
             let run = engine
                 .db
                 .create_run("chief-of-staff", "chat", "unfinished turn", None, "prompt")

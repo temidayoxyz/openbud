@@ -81,6 +81,10 @@ pub async fn start_server(
     http_port: u16,
     opencode_port: u16,
 ) -> anyhow::Result<(SocketAddr, OpenBudEngine)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+
     let engine = OpenBudEngine::init(data_dir.clone(), workspace_dir, opencode_port).await?;
     spawn_scheduler(engine.clone());
 
@@ -98,10 +102,6 @@ pub async fn start_server(
     };
     let app = build_router(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], http_port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let bound_addr = listener.local_addr()?;
-
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("Axum server error: {}", e);
@@ -113,12 +113,16 @@ pub async fn start_server(
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
+        .route("/mcp", get(mcp_status))
+        .route("/mcp/{id}", put(set_mcp))
+        .route("/models", get(list_models))
         .route("/health", get(get_health))
         .route("/runtime/refresh", post(refresh_runtime))
         .route("/kill-switch", post(set_kill_switch))
         .route("/dream", post(trigger_dream))
         .route("/events", get(sse_events))
         .route("/agents", get(list_agents).post(create_agent))
+        .route("/agents/{id}", put(edit_agent))
         .route("/agents/{id}/read", post(mark_agent_read))
         .route(
             "/agents/{id}/messages",
@@ -163,6 +167,13 @@ async fn get_bootstrap(State(state): State<AppState>) -> Json<serde_json::Value>
 /// SPA, Tauri webview, or the Vite dev server on 5173 proxied to this API).
 /// Non-browser clients send no Origin and are governed by the token check.
 async fn require_same_origin(req: Request<axum::body::Body>, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    if !host.is_some_and(|h| is_loopback_host(split_host_port(h).0)) {
+        return (StatusCode::FORBIDDEN, "Loopback host required").into_response();
+    }
     match req.headers().get(header::ORIGIN) {
         None => next.run(req).await,
         Some(origin) => {
@@ -248,6 +259,43 @@ async fn require_api_token(
     }
 }
 
+type McpResponse = Result<Json<std::collections::BTreeMap<String, String>>, (StatusCode, String)>;
+async fn mcp_status(State(state): State<AppState>) -> McpResponse {
+    state
+        .engine
+        .opencode
+        .mcp_status()
+        .await
+        .map(Json)
+        .map_err(upstream_err)
+}
+
+async fn set_mcp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ToggleBody>,
+) -> McpResponse {
+    state
+        .engine
+        .opencode
+        .set_mcp(&id, body.enabled)
+        .await
+        .map_err(upstream_err)?;
+    mcp_status(State(state)).await
+}
+
+async fn list_models(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<String>>, (StatusCode, String)> {
+    state
+        .engine
+        .opencode
+        .available_models()
+        .await
+        .map(Json)
+        .map_err(upstream_err)
+}
+
 async fn get_health(State(state): State<AppState>) -> Json<RuntimeStatus> {
     Json(state.engine.runtime_status().await)
 }
@@ -301,7 +349,7 @@ async fn sse_events(
             let json = serde_json::to_string(&ev).unwrap_or_default();
             Some(Ok(Event::default().data(json)))
         }
-        Err(_) => None,
+        Err(_) => Some(Ok(Event::default().event("resync").data("lagged"))),
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
@@ -317,10 +365,54 @@ async fn list_agents(
         .map_err(internal_err)
 }
 
+async fn validate_profile(
+    state: &AppState,
+    req: &CreateAgentRequest,
+) -> Result<(), (StatusCode, String)> {
+    if req.name.trim().is_empty() || req.role.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Enter a name and role".into()));
+    }
+    if let Some(path) = &req.workspace_path {
+        let base = state.engine.runtime_status().await.workspace_dir;
+        if !PathBuf::from(base).join(path).is_dir() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Choose an existing workspace directory".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn edit_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateAgentRequest>,
+) -> Result<Json<Agent>, (StatusCode, String)> {
+    validate_profile(&state, &req).await?;
+    let agent = state
+        .engine
+        .db
+        .edit_agent(&id, req)
+        .map_err(internal_err)?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "Bud unavailable or busy. Wait until its runs finish.".to_owned(),
+            )
+        })?;
+    let _ = state
+        .engine
+        .events
+        .send(ServerEvent::AgentUpdated(agent.clone()));
+    Ok(Json(agent))
+}
+
 async fn create_agent(
     State(state): State<AppState>,
     Json(req): Json<CreateAgentRequest>,
 ) -> Result<Json<Agent>, (StatusCode, String)> {
+    validate_profile(&state, &req).await?;
     let agent = state.engine.db.create_agent(req).map_err(internal_err)?;
     let _ = state
         .engine
@@ -408,7 +500,11 @@ async fn create_routine(
     State(state): State<AppState>,
     Json(req): Json<CreateRoutineRequest>,
 ) -> Result<Json<Routine>, (StatusCode, String)> {
-    let routine = state.engine.db.create_routine(req).map_err(internal_err)?;
+    let routine = state
+        .engine
+        .db
+        .create_routine(req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state
         .engine
         .events
@@ -458,6 +554,12 @@ async fn update_task_bucket(
     Path(id): Path<String>,
     Json(body): Json<TaskBucketBody>,
 ) -> Result<Json<Option<TaskItem>>, (StatusCode, String)> {
+    if !matches!(
+        body.bucket.as_str(),
+        "working" | "needs_input" | "ready_for_review" | "resolved"
+    ) {
+        return Err((StatusCode::BAD_REQUEST, "Unknown task bucket".into()));
+    }
     let task = state
         .engine
         .db
@@ -547,7 +649,8 @@ async fn write_memory(
                 ));
             }
         },
-        _ => None,
+        Some("user") | None => None,
+        _ => return Err((StatusCode::BAD_REQUEST, "Unknown memory scope".into())),
     };
     state
         .engine

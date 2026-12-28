@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 
 afterEach(() => cleanup());
 import { ChatThread } from "./ChatThread";
@@ -50,7 +56,7 @@ function renderThread(onSendMessage: (content: string) => Promise<void>) {
       streamingText=""
       activityNotes={[]}
       onCancelRun={vi.fn().mockResolvedValue(undefined)}
-    />
+    />,
   );
 }
 
@@ -58,11 +64,15 @@ describe("ChatThread composer reliability", () => {
   it("preserves the draft and shows an error when sending fails", async () => {
     const onSend = vi.fn().mockRejectedValue(new Error("OpenCode unreachable"));
     renderThread(onSend);
-    const box = screen.getByLabelText("Message Chief of Staff") as HTMLTextAreaElement;
+    const box = screen.getByLabelText(
+      "Message Chief of Staff",
+    ) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "hello needs a reply" } });
     fireEvent.click(screen.getByLabelText("Send message"));
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-    expect(screen.getByRole("alert").textContent).toContain("OpenCode unreachable");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "OpenCode unreachable",
+    );
     expect(box.value).toBe("hello needs a reply");
     expect(onSend).toHaveBeenCalledWith("hello needs a reply");
   });
@@ -70,7 +80,9 @@ describe("ChatThread composer reliability", () => {
   it("clears the composer only after a successful send", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     renderThread(onSend);
-    const box = screen.getByLabelText("Message Chief of Staff") as HTMLTextAreaElement;
+    const box = screen.getByLabelText(
+      "Message Chief of Staff",
+    ) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "all good" } });
     fireEvent.click(screen.getByLabelText("Send message"));
     await waitFor(() => expect(box.value).toBe(""));
@@ -106,10 +118,33 @@ describe("ChatThread composer reliability", () => {
         streamingText="partial answer"
         activityNotes={["tool bash"]}
         onCancelRun={vi.fn().mockResolvedValue(undefined)}
-      />
+      />,
     );
     expect(screen.getByLabelText("Stop the running turn")).toBeTruthy();
     expect(screen.getByText("Working")).toBeTruthy();
     expect(screen.getByText("partial answer")).toBeTruthy();
   });
+});
+
+it("preserves edits made while a turn is being queued", async () => {
+  let resolve!: () => void;
+  renderThread(
+    () =>
+      new Promise<void>((done) => {
+        resolve = done;
+      }),
+  );
+  const box = screen.getByLabelText(
+    "Message Chief of Staff",
+  ) as HTMLTextAreaElement;
+  fireEvent.change(box, { target: { value: "one" } });
+  fireEvent.click(screen.getByLabelText("Send message"));
+  fireEvent.change(box, { target: { value: "two" } });
+  resolve();
+  await waitFor(() =>
+    expect(
+      (screen.getByLabelText("Send message") as HTMLButtonElement).disabled,
+    ).toBe(false),
+  );
+  expect(box.value).toBe("two");
 });

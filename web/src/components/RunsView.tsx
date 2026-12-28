@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Square } from "lucide-react";
 import { api } from "../api";
 import type { Agent, Run, RunEvent } from "../types";
@@ -32,17 +32,44 @@ function eventSummary(ev: RunEvent): string {
 
 export function RunsView({
   runs,
+  liveEvents,
   agents,
   onCancelRun,
   onOpenAgent,
 }: {
   runs: Run[];
+  liveEvents: Record<string, RunEvent[]>;
   agents: Agent[];
   onCancelRun: (runId: string) => Promise<void>;
   onOpenAgent: (agentId: string) => void;
 }) {
-  const [expanded, setExpanded] = useState<Record<string, RunEvent[] | "loading">>({});
+  const [expanded, setExpanded] = useState<
+    Record<string, RunEvent[] | "loading" | "error">
+  >({});
   const agentMap = new Map(agents.map((a) => [a.id, a]));
+
+  // Refresh an expanded trail once when the live stream ends. Other
+  // updates arrive on the single app-wide SSE subscription.
+  const activeIds = runs
+    .filter((r) => ACTIVE.has(r.status))
+    .map((r) => r.id)
+    .join(",");
+  const previousActive = useRef(activeIds);
+  useEffect(() => {
+    const current = new Set(activeIds.split(","));
+    for (const id of previousActive.current.split(",")) {
+      if (!id || current.has(id) || !expanded[id]) continue;
+      void api
+        .listRunEvents(id)
+        .then((events) =>
+          setExpanded((prev) => (prev[id] ? { ...prev, [id]: events } : prev)),
+        )
+        .catch(() =>
+          setExpanded((prev) => (prev[id] ? { ...prev, [id]: "error" } : prev)),
+        );
+    }
+    previousActive.current = activeIds;
+  }, [activeIds, expanded]);
 
   const toggle = async (runId: string) => {
     if (expanded[runId]) {
@@ -58,50 +85,68 @@ export function RunsView({
       const events = await api.listRunEvents(runId);
       setExpanded((prev) => ({ ...prev, [runId]: events }));
     } catch {
-      setExpanded((prev) => ({ ...prev, [runId]: [] }));
+      setExpanded((prev) => ({ ...prev, [runId]: "error" }));
     }
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#FAF9F7] px-8 py-8">
+    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-[#171717]">Runs</h1>
+          <h1 className="text-xl font-semibold text-ink">Runs</h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Every chat turn and routine execution, with its full event trail. Runs survive
-            restarts; interrupted ones are marked as such — never silently retried blind.
+            Every chat turn and routine execution, with its full event trail.
+            Runs survive restarts; interrupted ones are marked as such — never
+            silently retried blind.
           </p>
         </div>
 
         {runs.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-black/10 bg-white/60 p-8 text-center text-sm text-neutral-500">
-            No runs yet. Send a message to a companion or wait for a routine to fire.
+          <div className="rounded-xl border border-dashed border-black/10 bg-surface/60 p-8 text-center text-sm text-neutral-500">
+            No runs yet. Send a message to a Bud or wait for a routine to fire.
           </div>
         ) : (
           <div className="space-y-2">
             {runs.map((run) => {
               const agent = agentMap.get(run.agentId);
-              const events = expanded[run.id];
+              const snapshot = expanded[run.id];
+              const events =
+                Array.isArray(snapshot) && liveEvents[run.id]
+                  ? [
+                      ...new Map(
+                        [...snapshot, ...liveEvents[run.id]].map((e) => [
+                          e.seq,
+                          e,
+                        ]),
+                      ).values(),
+                    ].sort((a, b) => a.seq - b.seq)
+                  : snapshot;
               const isActive = ACTIVE.has(run.status);
               return (
                 <div
                   key={run.id}
-                  className="rounded-2xl border border-black/[0.06] bg-white px-4 py-3.5 shadow-2xs"
+                  className="rounded-xl border border-black/[0.06] bg-surface px-4 py-3.5 shadow-2xs"
                 >
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <span
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                        STATUS_STYLES[run.status] ?? "bg-neutral-100 text-neutral-600"
+                        STATUS_STYLES[run.status] ??
+                        "bg-neutral-100 text-neutral-600"
                       }`}
                     >
                       {run.status.replace(/_/g, " ")}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-[#171717]">{run.title}</p>
+                      <p className="truncate text-sm font-medium text-ink">
+                        {run.title}
+                      </p>
                       <p className="truncate text-xs text-neutral-500">
                         {run.kind}
-                        {agent ? ` · ${agent.name}` : ""} · started {formatTime(run.startedAt ?? run.createdAt)}
-                        {run.finishedAt ? ` · finished ${formatTime(run.finishedAt)}` : ""}
+                        {agent ? ` · ${agent.name}` : ""} · started{" "}
+                        {formatTime(run.startedAt ?? run.createdAt)}
+                        {run.finishedAt
+                          ? ` · finished ${formatTime(run.finishedAt)}`
+                          : ""}
                       </p>
                     </div>
                     {isActive && (
@@ -117,9 +162,15 @@ export function RunsView({
                       onClick={() => void toggle(run.id)}
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-neutral-500 hover:bg-black/[0.04]"
                       aria-expanded={events !== undefined}
-                      aria-label={events ? "Hide run events" : "Show run events"}
+                      aria-label={
+                        events ? "Hide run events" : "Show run events"
+                      }
                     >
-                      {events ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      {events ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      )}
                       Events
                     </button>
                     {agent && (
@@ -141,6 +192,11 @@ export function RunsView({
                       “{run.resultPreview}”
                     </p>
                   )}
+                  {events === "error" && (
+                    <p role="alert" className="text-sm text-rose-700">
+                      Could not load events. Close and reopen to retry.
+                    </p>
+                  )}
                   {events === "loading" && (
                     <p className="mt-3 text-xs text-neutral-400" role="status">
                       Loading events…
@@ -149,9 +205,11 @@ export function RunsView({
                   {Array.isArray(events) && (
                     <ol className="mt-3 space-y-1 border-t border-black/[0.05] pt-3">
                       {events.length === 0 && (
-                        <li className="text-xs text-neutral-400">No events recorded.</li>
+                        <li className="text-xs text-neutral-400">
+                          No events recorded.
+                        </li>
                       )}
-                      {events.slice(0, 200).map((ev) => (
+                      {events.slice(-200).map((ev) => (
                         <li key={ev.id} className="flex gap-2 text-[11px]">
                           <span className="w-8 shrink-0 text-right font-mono text-neutral-300">
                             {ev.seq}
@@ -163,7 +221,7 @@ export function RunsView({
                       ))}
                       {events.length > 200 && (
                         <li className="text-[11px] text-neutral-400">
-                          …and {events.length - 200} more events
+                          …and {events.length - 200} earlier events
                         </li>
                       )}
                     </ol>

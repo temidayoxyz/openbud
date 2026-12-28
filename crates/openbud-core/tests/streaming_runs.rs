@@ -131,42 +131,54 @@ async fn emit_sequence(state: FakeState) {
         Mode::DreamFlow => {
             send_event(
                 &state,
-                "session.text.delta",
-                json!({ "sessionID": sid, "ordinal": 0, "delta": "- Prefers concise, direct answers\n- Building OpenBud persistent memory" }),
+                "session.next.step.ended",
+                json!({"sessionID":sid,"finish":"tool-calls"}),
             )
             .await;
             send_event(
                 &state,
-                "session.execution.succeeded",
-                json!({ "sessionID": sid }),
+                "session.next.text.delta",
+                json!({"delta":"UNSCOPED"}),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.next.text.delta",
+                json!({ "sessionID": sid, "textID": "txt_1", "delta": "- Prefers concise, direct answers\n- Building OpenBud persistent memory" }),
+            )
+            .await;
+            send_event(
+                &state,
+                "session.next.step.ended",
+                json!({ "sessionID": sid, "finish":"stop" }),
             )
             .await;
         }
         Mode::GoalProgressFlow => {
             send_event(
                 &state,
-                "session.text.delta",
-                json!({ "sessionID": sid, "ordinal": 0, "delta": "Status update:\nMaintain zero failing tests across local repos — progress 85%." }),
+                "session.next.text.delta",
+                json!({ "sessionID": sid, "textID": "txt_1", "delta": "Status update:\nMaintain zero failing tests across local repos — progress 85%." }),
             )
             .await;
             send_event(
                 &state,
-                "session.execution.succeeded",
-                json!({ "sessionID": sid }),
+                "session.next.step.ended",
+                json!({ "sessionID": sid, "finish":"stop" }),
             )
             .await;
         }
         Mode::PermissionFlow => {
             send_event(
                 &state,
-                "session.text.delta",
-                json!({ "sessionID": sid, "ordinal": 0, "delta": "Hello " }),
+                "session.next.text.delta",
+                json!({ "sessionID": sid, "textID": "txt_1", "delta": "Hello " }),
             )
             .await;
             send_event(
                 &state,
-                "session.text.delta",
-                json!({ "sessionID": sid, "ordinal": 0, "delta": "world" }),
+                "session.next.text.delta",
+                json!({ "sessionID": sid, "textID": "txt_1", "delta": "world" }),
             )
             .await;
             send_event(
@@ -189,16 +201,11 @@ async fn emit_sequence(state: FakeState) {
             }
             send_event(
                 &state,
-                "session.text.delta",
-                json!({ "sessionID": sid, "ordinal": 0, "delta": " done" }),
+                "session.next.text.delta",
+                json!({ "sessionID": sid, "textID": "txt_1", "delta": " done" }),
             )
             .await;
-            send_event(
-                &state,
-                "session.execution.succeeded",
-                json!({ "sessionID": sid }),
-            )
-            .await;
+            send_event(&state, "session.idle", json!({ "sessionID": sid })).await;
         }
     }
 }
@@ -228,6 +235,19 @@ async fn handle_conn(mut stream: TcpStream, state: FakeState) {
         return;
     }
 
+    if route == "/api/model" {
+        respond(
+            &mut stream,
+            200,
+            r#"{"data":[{"providerID":"test","id":"smoke"}]}"#,
+        )
+        .await;
+        return;
+    }
+    if route.ends_with("/model") && method == "POST" {
+        respond(&mut stream, 200, "{}").await;
+        return;
+    }
     if route == "/api/info" {
         respond(
             &mut stream,
@@ -247,6 +267,8 @@ async fn handle_conn(mut stream: TcpStream, state: FakeState) {
         return;
     }
     if route.ends_with("/prompt") && method == "POST" {
+        let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(payload["prompt"]["text"].is_string());
         respond(&mut stream, 200, "{}").await;
         let s = state.clone();
         tokio::spawn(async move {
@@ -258,7 +280,7 @@ async fn handle_conn(mut stream: TcpStream, state: FakeState) {
         let decision = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| {
-                v.get("decision")
+                v.get("reply")
                     .and_then(|d| d.as_str())
                     .map(|s| s.to_string())
             });
@@ -288,9 +310,7 @@ async fn wait_until(mut check: impl FnMut() -> bool, timeout_secs: u64, what: &s
 async fn permission_flow_pauses_resumes_and_completes() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, fake) = start_fake(Mode::PermissionFlow).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
-        .unwrap();
+    let engine = test_engine(tmp.path(), port).await;
 
     let user = engine
         .send_message(
@@ -410,9 +430,7 @@ async fn permission_flow_pauses_resumes_and_completes() {
 async fn execution_failure_is_truthful() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, _fake) = start_fake(Mode::FailExecution).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
-        .unwrap();
+    let engine = test_engine(tmp.path(), port).await;
 
     engine
         .send_message(
@@ -469,9 +487,7 @@ async fn execution_failure_is_truthful() {
 async fn dreaming_consolidates_into_agent_scope() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, _fake) = start_fake(Mode::DreamFlow).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
-        .unwrap();
+    let engine = test_engine(tmp.path(), port).await;
     engine
         .db
         .add_message(
@@ -555,8 +571,14 @@ fn latest_run(engine: &OpenBudEngine, agent_id: &str) -> openbud_core::models::R
 async fn routine_success_advances_schedule_and_updates_goal() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, _fake) = start_fake(Mode::GoalProgressFlow).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
+    let engine = test_engine(tmp.path(), port).await;
+    engine
+        .db
+        .create_goal(openbud_core::models::CreateGoalRequest {
+            agent_id: "code-watcher".into(),
+            title: "Maintain zero failing tests across local repos".into(),
+            target_metric: "100% passing checks".into(),
+        })
         .unwrap();
     let routine_id = make_routine(&engine, "code-watcher", "Daily test sweep");
     let before = engine.db.get_routine(&routine_id).unwrap().unwrap();
@@ -572,6 +594,16 @@ async fn routine_success_advances_schedule_and_updates_goal() {
 
     let run = latest_run(&engine, "code-watcher");
     assert_eq!(run.kind, "routine");
+    assert!(
+        engine
+            .db
+            .get_agent("code-watcher")
+            .unwrap()
+            .unwrap()
+            .opencode_session_id
+            .is_none(),
+        "routine session must not replace chat"
+    );
     let after = engine.db.get_routine(&routine_id).unwrap().unwrap();
     assert_eq!(after.attempts, 0);
     assert!(after.last_error.is_none());
@@ -597,9 +629,7 @@ async fn routine_success_advances_schedule_and_updates_goal() {
 async fn routine_failure_backs_off_then_resets() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, _fake) = start_fake(Mode::FailExecution).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
-        .unwrap();
+    let engine = test_engine(tmp.path(), port).await;
     let routine_id = make_routine(&engine, "inbox-triage", "Failing sweep");
 
     for expected_attempts in [1i64, 2] {
@@ -643,9 +673,7 @@ async fn routine_failure_backs_off_then_resets() {
 async fn overlap_rejected_and_trigger_preserves_schedule() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (port, _fake) = start_fake(Mode::PermissionFlow).await;
-    let engine = OpenBudEngine::init(tmp.path().join("data"), tmp.path().to_path_buf(), port)
-        .await
-        .unwrap();
+    let engine = test_engine(tmp.path(), port).await;
     let routine_id = make_routine(&engine, "research-muse", "Weekly digest");
 
     engine.run_routine_now(&routine_id).await.unwrap();
@@ -717,4 +745,15 @@ async fn overlap_rejected_and_trigger_preserves_schedule() {
         after.next_run_at, scheduled_next,
         "trigger runs must not perturb the schedule"
     );
+}
+
+async fn test_engine(path: &std::path::Path, port: u16) -> OpenBudEngine {
+    let engine = OpenBudEngine::init(path.join("data"), path.to_path_buf(), port)
+        .await
+        .unwrap();
+    rusqlite::Connection::open(path.join("data/openbud.db"))
+        .unwrap()
+        .execute_batch(include_str!("agents.sql"))
+        .unwrap();
+    engine
 }

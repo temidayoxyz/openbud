@@ -1,6 +1,6 @@
 use crate::models::*;
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,14 @@ pub struct Database {
 }
 
 impl Database {
+    #[cfg(test)]
+    pub(crate) fn install_test_agents(&self) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch(include_str!("../tests/agents.sql"))
+            .unwrap();
+    }
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -22,7 +30,6 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
-        db.seed_if_empty()?;
         Ok(db)
     }
 
@@ -131,297 +138,21 @@ impl Database {
             ",
         )?;
         migrate_v2(&conn)?;
-        Ok(())
-    }
-
-    fn seed_if_empty(&self) -> Result<()> {
-        let count: i64 = {
-            let conn = self.conn.lock().unwrap();
-            conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?
-        };
-        if count > 0 {
-            return Ok(());
-        }
-
-        let now = Utc::now();
-        let now_s = now.to_rfc3339();
-        let in_1h = (now + Duration::hours(1)).to_rfc3339();
-        let in_6h = (now + Duration::hours(6)).to_rfc3339();
-        let in_24h = (now + Duration::hours(24)).to_rfc3339();
-
-        let agents = vec![
-            (
-                "chief-of-staff",
-                "Chief of Staff",
-                "Coordinates goals, daily digests & priorities",
-                "🟣",
-                "#7C5CFF",
-                "You are Chief of Staff, a calm, proactive persistent companion. Help the user stay on top of priorities, summarize workspace activity, and coordinate other OpenBud companions.",
-                "needs_input",
-                1_i64,
-                "Morning priorities digest ready — 1 action needs your approval.",
-            ),
-            (
-                "code-watcher",
-                "Code Watcher",
-                "Monitors local repos, tests & PR readiness",
-                "🟢",
-                "#10B981",
-                "You are Code Watcher, a persistent engineering companion running on OpenCode. You inspect repositories, check git status, run tests when asked, and surface concise diffs.",
-                "idle",
-                0_i64,
-                "Watching local workspace. All checks clean.",
-            ),
-            (
-                "research-muse",
-                "Research Muse",
-                "Deep dives, synthesis & long-term memory notes",
-                "🟠",
-                "#F59E0B",
-                "You are Research Muse, a thoughtful research companion. You synthesize articles, organize notes in memory, and keep track of ongoing reading goals.",
-                "idle",
-                0_i64,
-                "Saved notes on Building Persistent Agents to memory.",
-            ),
-            (
-                "inbox-triage",
-                "Inbox & Tasks",
-                "Triages follow-ups, reminders & routines",
-                "🔵",
-                "#3B82F6",
-                "You are Inbox & Tasks, a structured companion that tracks open loops, reminders, and scheduled follow-ups.",
-                "idle",
-                0_i64,
-                "3 routines active. Next sweep at 6:00 PM.",
-            ),
-        ];
-
-        let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('kill_switch_paused', 'false')",
             [],
         )?;
-
-        for (id, name, role, emoji, color, prompt, status, unread, preview) in &agents {
-            conn.execute(
-                "INSERT INTO agents (id, name, role, avatar_emoji, avatar_color, system_prompt, workspace_path, opencode_session_id, status, unread_count, last_message_preview, last_active_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?11)",
-                params![id, name, role, emoji, color, prompt, ".", status, unread, preview, now_s],
-            )?;
-        }
-
-        // Seed initial conversation for Chief of Staff
-        let msg1_id = Uuid::new_v4().to_string();
-        conn.execute(
-            "INSERT INTO messages (id, agent_id, role, content, card_type, card_payload, created_at)
-             VALUES (?1, 'chief-of-staff', 'assistant', ?2, 'digest', ?3, ?4)",
-            params![
-                msg1_id,
-                "Good afternoon! I'm your local Chief of Staff running on OpenBud + OpenCode. Your memory workspace is initialized and routines are standing by.",
-                serde_json::json!({
-                    "title": "Workspace Ready",
-                    "items": [
-                        "4 persistent companions configured",
-                        "File-backed memory initialized (profile, goals, projects, learnings)",
-                        "OpenCode runtime bridge ready for local sessions"
-                    ]
-                })
-                .to_string(),
-                now_s
-            ],
-        )?;
-
-        let approval_id = Uuid::new_v4().to_string();
-        let msg2_id = Uuid::new_v4().to_string();
-        let approval_payload = serde_json::json!({
-            "approvalId": approval_id,
-            "title": "Run initial workspace health & git status check",
-            "description": "Allow Code Watcher to inspect the local workspace directory and record baseline project context in memory/projects.md.",
-            "actionKind": "shell",
-            "status": "pending"
-        });
-        conn.execute(
-            "INSERT INTO approvals (id, agent_id, title, description, action_kind, payload, status, created_at)
-             VALUES (?1, 'chief-of-staff', ?2, ?3, 'shell', ?4, 'pending', ?5)",
-            params![
-                approval_id,
-                "Run initial workspace health & git status check",
-                "Allow Code Watcher to inspect the local workspace directory and record baseline project context in memory/projects.md.",
-                approval_payload.to_string(),
-                now_s
-            ],
-        )?;
-        conn.execute(
-            "INSERT INTO messages (id, agent_id, role, content, card_type, card_payload, created_at)
-             VALUES (?1, 'chief-of-staff', 'assistant', ?2, 'approval', ?3, ?4)",
-            params![
-                msg2_id,
-                "Before I run my first automated workspace scan, please confirm this action:",
-                approval_payload.to_string(),
-                now_s
-            ],
-        )?;
-
-        // Seed goals
-        let goals = vec![
-            (
-                "chief-of-staff",
-                "Keep daily priorities & open loops clear",
-                "0 unresolved blockers",
-                "active",
-                65_i64,
-            ),
-            (
-                "code-watcher",
-                "Maintain zero failing tests across local repos",
-                "100% passing checks",
-                "active",
-                80_i64,
-            ),
-            (
-                "research-muse",
-                "Consolidate architecture notes into long-term memory",
-                "Weekly dreaming digest",
-                "active",
-                45_i64,
-            ),
-        ];
-        for (agent_id, title, metric, status, progress) in goals {
-            conn.execute(
-                "INSERT INTO goals (id, agent_id, title, target_metric, status, progress, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![Uuid::new_v4().to_string(), agent_id, title, metric, status, progress, now_s],
-            )?;
-        }
-
-        // Seed routines
-        let routines = vec![
-            ("chief-of-staff", "Morning briefing", "Every day at 8:00 AM", 86400_i64, "Summarize active goals, pending approvals, and top 3 priorities for today.", true, &in_24h),
-            ("code-watcher", "Workspace health sweep", "Every 6 hours", 21600_i64, "Check workspace status and summarize any modified or untracked files.", true, &in_6h),
-            ("research-muse", "Memory dreaming consolidation", "Every 24 hours", 86400_i64, "Review recent conversations and distill durable preferences and project facts into memory/learnings.md.", true, &in_24h),
-            ("inbox-triage", "Open loops check-in", "Every 1 hour", 3600_i64, "Check if any tasks have been waiting in Needs Input for over 4 hours.", false, &in_1h),
-        ];
-        for (agent_id, title, label, interval, prompt, enabled, next_run) in routines {
-            conn.execute(
-                "INSERT INTO routines (id, agent_id, title, schedule_label, interval_seconds, prompt, enabled, last_run_at, next_run_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
-                params![Uuid::new_v4().to_string(), agent_id, title, label, interval, prompt, if enabled { 1 } else { 0 }, next_run, now_s],
-            )?;
-        }
-
-        // Seed tasks (Duet / Spark style)
-        let tasks = vec![
-            (
-                "chief-of-staff",
-                "Initial workspace scan",
-                "Needs input · Approve baseline workspace check",
-                "needs_input",
-            ),
-            (
-                "research-muse",
-                "Persistent Agents architecture brief",
-                "Ready for review · Synthesized 4 core pillars",
-                "ready_for_review",
-            ),
-            (
-                "code-watcher",
-                "OpenCode runtime heartbeat",
-                "Working · Monitoring local serve daemon",
-                "working",
-            ),
-        ];
-        for (agent_id, title, subtitle, bucket) in tasks {
-            conn.execute(
-                "INSERT INTO tasks (id, agent_id, title, subtitle, bucket, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![
-                    Uuid::new_v4().to_string(),
-                    agent_id,
-                    title,
-                    subtitle,
-                    bucket,
-                    now_s
-                ],
-            )?;
-        }
-
-        // Seed connectors (Muse style)
-        let connectors = vec![
-            (
-                "opencode-local",
-                "OpenCode Runtime",
-                "Runtime",
-                "Local OpenCode HTTP daemon (`opencode serve`) for sessions, tools & subagents",
-                true,
-                "local:4096",
-            ),
-            (
-                "local-fs",
-                "Local Workspace Files",
-                "Filesystem",
-                "Scoped read/write access to your configured project directory & memory/",
-                true,
-                "workspace",
-            ),
-            (
-                "git-cli",
-                "Git & Repository Context",
-                "Developer",
-                "Read-only branch, status, and diff inspection in local repositories",
-                true,
-                "read-only",
-            ),
-            (
-                "github-mcp",
-                "GitHub (MCP)",
-                "Developer",
-                "Issues, PRs, and repository notifications via MCP",
-                false,
-                "disconnected",
-            ),
-            (
-                "gmail-mcp",
-                "Gmail & Calendar (MCP)",
-                "Productivity",
-                "Read-only digests and drafted replies with approval gate",
-                false,
-                "disconnected",
-            ),
-        ];
-        for (id, name, category, desc, connected, scope) in connectors {
-            conn.execute(
-                "INSERT INTO connectors (id, name, category, description, connected, scope)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    id,
-                    name,
-                    category,
-                    desc,
-                    if connected { 1 } else { 0 },
-                    scope
-                ],
-            )?;
-        }
-
-        conn.execute(
-            "INSERT INTO audit_logs (id, agent_id, event_type, summary, details, created_at)
-             VALUES (?1, NULL, 'system_init', 'OpenBud local workspace initialized', 'Seeded 4 persistent companions, routines, goals, and memory files.', ?2)",
-            params![Uuid::new_v4().to_string(), now_s],
-        )?;
-
         Ok(())
     }
 
     pub fn is_kill_switch_paused(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let val: String = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'kill_switch_paused'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or_else(|_| "false".to_string());
-        Ok(val == "true")
+        let val: String = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'kill_switch_paused'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(val != "false")
     }
 
     pub fn set_kill_switch_paused(&self, paused: bool) -> Result<()> {
@@ -505,7 +236,7 @@ impl Database {
             opencode_session_id: None,
             status: "idle".to_string(),
             unread_count: 0,
-            last_message_preview: "Ready to help.".to_string(),
+            last_message_preview: String::new(),
             last_active_at: now.clone(),
             created_at: now,
         };
@@ -531,6 +262,26 @@ impl Database {
             ],
         )?;
         Ok(agent)
+    }
+
+    // Keep identity, history and memory. A workspace, instructions or model
+    // change needs a clean context so the old session cannot override it.
+    pub fn edit_agent(&self, id: &str, req: CreateAgentRequest) -> Result<Option<Agent>> {
+        let workspace = req.workspace_path.unwrap_or_else(|| ".".into());
+        let prompt = req.system_prompt.unwrap_or_else(|| {
+            format!("You are a persistent OpenBud companion. Role: {}", req.role)
+        });
+        let changed=self.conn.lock().unwrap().execute(
+            "UPDATE agents SET name=?2, role=?3, avatar_emoji=COALESCE(?4,avatar_emoji),
+             avatar_color=COALESCE(?5,avatar_color), system_prompt=?6, workspace_path=?7, model=?8,
+             opencode_session_id=CASE WHEN workspace_path=?7 AND model IS ?8 AND system_prompt=?6 AND role=?3 AND name=?2
+             THEN opencode_session_id ELSE NULL END
+             WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM runs WHERE agent_id=?1 AND status IN ('queued','running','waiting_approval'))",
+            params![id,req.name,req.role,req.avatar_emoji,req.avatar_color,prompt,workspace,req.model])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_agent(id)
     }
 
     pub fn update_agent_runtime(
@@ -798,6 +549,37 @@ impl Database {
             .clone()
             .filter(|k| !k.trim().is_empty())
             .unwrap_or_else(|| "interval".to_string());
+        anyhow::ensure!(
+            self.get_agent(&req.agent_id)?.is_some(),
+            "Unknown companion"
+        );
+        anyhow::ensure!(
+            !req.title.trim().is_empty() && !req.prompt.trim().is_empty(),
+            "A title and prompt are required"
+        );
+        match kind.as_str() {
+            "daily" => {
+                anyhow::ensure!(
+                    req.schedule_time
+                        .as_deref()
+                        .and_then(crate::scheduler::parse_hhmm)
+                        .is_some(),
+                    "Enter a daily time in HH:MM format"
+                );
+                anyhow::ensure!(
+                    req.timezone
+                        .as_deref()
+                        .and_then(|tz| tz.parse::<chrono_tz::Tz>().ok())
+                        .is_some(),
+                    "Enter a valid IANA timezone"
+                );
+            }
+            "interval" => anyhow::ensure!(
+                (60..=315_360_000).contains(&req.interval_seconds),
+                "Interval must be between 60 and 315360000 seconds"
+            ),
+            _ => anyhow::bail!("Unknown schedule type"),
+        }
         let interval = req.interval_seconds.max(60);
         let next = crate::scheduler::compute_next_run(
             &kind,
@@ -1003,10 +785,13 @@ impl Database {
     pub fn resolve_approval(&self, id: &str, status: &str) -> Result<Option<ApprovalRequest>> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE approvals SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+        let changed = conn.execute(
+            "UPDATE approvals SET status = ?2, resolved_at = ?3 WHERE id = ?1 AND status='pending'",
             params![id, status, now],
         )?;
+        if changed == 0 {
+            return Ok(None);
+        }
         // Also update embedded card payload in messages so inline UI reflects the decision
         let mut stmt = conn.prepare(
             "SELECT id, card_payload FROM messages WHERE card_type = 'approval' AND card_payload LIKE ?1",
@@ -1176,9 +961,13 @@ impl Database {
             finished_at: None,
         };
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        // Claim the routine in the INSERT itself, including across connections.
+        let inserted = conn.execute(
             "INSERT INTO runs (id, agent_id, kind, status, title, routine_id, opencode_session_id, prompt_preview, result_preview, error, created_at, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+             WHERE ?6 IS NULL OR NOT EXISTS (
+                SELECT 1 FROM runs WHERE routine_id = ?6
+                AND status IN ('queued','running','waiting_approval'))",
             params![
                 run.id,
                 run.agent_id,
@@ -1195,6 +984,7 @@ impl Database {
                 run.finished_at
             ],
         )?;
+        anyhow::ensure!(inserted == 1, "Routine already has an active run");
         Ok(run)
     }
 
@@ -1536,6 +1326,59 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_created_profile_survives_restart_and_color_edits_preserve_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("workspace.db");
+        let db = Database::open(&path).unwrap();
+        let mut profile = CreateAgentRequest {
+            name: "June".into(),
+            role: "Planning".into(),
+            avatar_emoji: Some("bud:Miso".into()),
+            avatar_color: Some("#ff9f68".into()),
+            model: Some("test/smoke".into()),
+            workspace_path: None,
+            system_prompt: None,
+        };
+        let id = db.create_agent(profile.clone()).unwrap().id;
+        db.update_agent_runtime(&id, "idle", Some("session-a"), None, 0)
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.list_agents().unwrap().len(), 1);
+        profile.avatar_color = Some("#64d5b1".into());
+        let saved = db.edit_agent(&id, profile.clone()).unwrap().unwrap();
+        assert_eq!(saved.avatar_color, "#64d5b1");
+        assert_eq!(saved.opencode_session_id.as_deref(), Some("session-a"));
+        profile.workspace_path = Some("other".into());
+        assert!(db
+            .edit_agent(&id, profile)
+            .unwrap()
+            .unwrap()
+            .opencode_session_id
+            .is_none());
+    }
+
+    #[test]
+    fn fresh_workspace_is_quiet_and_admission_is_exclusive() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("new.db");
+        let db = Database::open(&path).unwrap();
+        assert!(db.list_agents().unwrap().is_empty());
+        db.install_test_agents();
+        assert!(db.list_approvals().unwrap().is_empty());
+        assert!(db.list_tasks().unwrap().is_empty());
+        assert!(db.list_routines(None).unwrap().is_empty());
+        let other = Database::open(&path).unwrap();
+        let enqueue =
+            |db: &Database| db.create_run("chief-of-staff", "routine", "Check", Some("r"), "");
+        let run = enqueue(&db).unwrap();
+        assert!(enqueue(&other).is_err());
+        db.update_run_status(&run.id, "failed", None, None, None)
+            .unwrap();
+        assert!(enqueue(&other).is_ok());
+    }
 
     #[test]
     fn v1_database_migrates_preserving_rows() {

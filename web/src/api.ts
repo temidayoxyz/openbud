@@ -16,9 +16,13 @@ let cachedToken: string | null = null;
 let tokenPromise: Promise<string> | null = null;
 
 /** Fetch (once) and cache the per-launch API token from same-origin bootstrap. */
-export function ensureApiToken(): Promise<string> {
+export function ensureApiToken(refresh = false): Promise<string> {
+  if (refresh) {
+    cachedToken = null;
+    tokenPromise = null;
+  }
   if (cachedToken) return Promise.resolve(cachedToken);
-  tokenPromise ??= fetch("/api/bootstrap")
+  tokenPromise ??= fetch("/api/bootstrap", { cache: "no-store" })
     .then(async (r) => {
       if (!r.ok) throw new Error(`bootstrap failed: HTTP ${r.status}`);
       const data = (await r.json()) as { token: string };
@@ -32,12 +36,20 @@ export function ensureApiToken(): Promise<string> {
   return tokenPromise;
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+async function req<T>(
+  path: string,
+  init?: RequestInit,
+  retry = true,
+): Promise<T> {
   const token = await ensureApiToken();
   const res = await fetch(`/api${path}`, {
     headers: { "Content-Type": "application/json", "x-openbud-token": token },
     ...init,
   });
+  if (res.status === 401 && retry) {
+    if (cachedToken === token) await ensureApiToken(true);
+    return req<T>(path, init, false);
+  }
   if (!res.ok) {
     const text = await res.text();
     throw new Error(text || `HTTP ${res.status}`);
@@ -67,8 +79,17 @@ export interface CreateRoutineData {
 }
 
 export const api = {
+  mcp: (name?: string, enabled?: boolean) =>
+    name
+      ? req<Record<string, string>>(`/mcp/${encodeURIComponent(name)}`, {
+          method: "PUT",
+          body: JSON.stringify({ enabled }),
+        })
+      : req<Record<string, string>>("/mcp"),
+  models: () => req<string[]>("/models"),
   health: () => req<RuntimeStatus>("/health"),
-  refreshRuntime: () => req<RuntimeStatus>("/runtime/refresh", { method: "POST" }),
+  refreshRuntime: () =>
+    req<RuntimeStatus>("/runtime/refresh", { method: "POST" }),
   setKillSwitch: (paused: boolean) =>
     req<RuntimeStatus>("/kill-switch", {
       method: "POST",
@@ -81,11 +102,15 @@ export const api = {
     }),
 
   listAgents: () => req<Agent[]>("/agents"),
+  editAgent: (id: string, data: CreateAgentData) =>
+    req<Agent>(`/agents/${id}`, { method: "PUT", body: JSON.stringify(data) }),
   createAgent: (data: CreateAgentData) =>
     req<Agent>("/agents", { method: "POST", body: JSON.stringify(data) }),
-  markAgentRead: (id: string) => req<Agent | null>(`/agents/${id}/read`, { method: "POST" }),
+  markAgentRead: (id: string) =>
+    req<Agent | null>(`/agents/${id}/read`, { method: "POST" }),
 
-  listMessages: (agentId: string) => req<Message[]>(`/agents/${agentId}/messages`),
+  listMessages: (agentId: string) =>
+    req<Message[]>(`/agents/${agentId}/messages`),
   sendMessage: (agentId: string, content: string) =>
     req<Message>(`/agents/${agentId}/messages`, {
       method: "POST",
@@ -93,9 +118,15 @@ export const api = {
     }),
 
   listGoals: (agentId?: string) =>
-    req<Goal[]>(agentId ? `/goals?agent_id=${encodeURIComponent(agentId)}` : "/goals"),
-  createGoal: (data: { agentId: string; title: string; target_metric?: string; targetMetric: string }) =>
-    req<Goal>("/goals", { method: "POST", body: JSON.stringify(data) }),
+    req<Goal[]>(
+      agentId ? `/goals?agent_id=${encodeURIComponent(agentId)}` : "/goals",
+    ),
+  createGoal: (data: {
+    agentId: string;
+    title: string;
+    target_metric?: string;
+    targetMetric: string;
+  }) => req<Goal>("/goals", { method: "POST", body: JSON.stringify(data) }),
   updateGoalProgress: (id: string, progress: number, status?: string) =>
     req<Goal | null>(`/goals/${id}/progress`, {
       method: "POST",
@@ -103,7 +134,11 @@ export const api = {
     }),
 
   listRoutines: (agentId?: string) =>
-    req<Routine[]>(agentId ? `/routines?agent_id=${encodeURIComponent(agentId)}` : "/routines"),
+    req<Routine[]>(
+      agentId
+        ? `/routines?agent_id=${encodeURIComponent(agentId)}`
+        : "/routines",
+    ),
   createRoutine: (data: CreateRoutineData) =>
     req<Routine>("/routines", { method: "POST", body: JSON.stringify(data) }),
   toggleRoutine: (id: string, enabled: boolean) =>
@@ -111,8 +146,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
-  runRoutineNow: (id: string) => req<Routine>(`/routines/${id}/run`, { method: "POST" }),
-  fireTrigger: (id: string) => req<Routine>(`/triggers/${id}/fire`, { method: "POST" }),
+  runRoutineNow: (id: string) =>
+    req<Routine>(`/routines/${id}/run`, { method: "POST" }),
+  fireTrigger: (id: string) =>
+    req<Routine>(`/triggers/${id}/fire`, { method: "POST" }),
 
   listTasks: () => req<TaskItem[]>("/tasks"),
   updateTaskBucket: (id: string, bucket: string) =>
@@ -130,18 +167,21 @@ export const api = {
 
   listRuns: (agentId?: string, limit = 50) =>
     req<Run[]>(
-      `/runs?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ""}`
+      `/runs?limit=${limit}${agentId ? `&agent_id=${encodeURIComponent(agentId)}` : ""}`,
     ),
   listRunEvents: (runId: string) => req<RunEvent[]>(`/runs/${runId}/events`),
-  cancelRun: (runId: string) => req<Run | null>(`/runs/${runId}/cancel`, { method: "POST" }),
+  cancelRun: (runId: string) =>
+    req<Run | null>(`/runs/${runId}/cancel`, { method: "POST" }),
 
   listMemory: (agentId?: string) =>
-    req<MemoryFile[]>(agentId ? `/memory?agent_id=${encodeURIComponent(agentId)}` : "/memory"),
+    req<MemoryFile[]>(
+      agentId ? `/memory?agent_id=${encodeURIComponent(agentId)}` : "/memory",
+    ),
   writeMemory: (
     name: string,
     content: string,
     scope: "user" | "agent" = "user",
-    agentId?: string
+    agentId?: string,
   ) =>
     req<MemoryFile>(`/memory/${encodeURIComponent(name)}`, {
       method: "PUT",

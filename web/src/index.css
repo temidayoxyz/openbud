@@ -5,7 +5,13 @@
   body,
   #root {
     height: 100%;
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family:
+      "Inter",
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
   }
 
   :focus-visible {
@@ -123,4 +129,187 @@
   border: none;
   border-top: 1px solid rgba(0, 0, 0, 0.12);
   margin: 0.8em 0;
+}
+
+@theme {
+  --color-shell: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-ink: #20242b;
+  --color-action: #272e41;
+  --color-brand: #5246be;
+  --color-selection: #eae9fc;
+  --color-neutral-400: #6b7280;
+  --color-neutral-500: #596274;
+  --radius-xl: 12px;
+}
+:root {
+  color-scheme: light;
+  --ring: #6356d5;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-shell: #15171c;
+  --color-surface: #1e2128;
+  --color-ink: #f0f1f6;
+  --color-action: #464077;
+  --color-brand: #bbb4ff;
+  --color-selection: #343151;
+  --color-black: #eff0ff;
+  --color-neutral-50: #292d35;
+  --color-neutral-100: #333744;
+  --color-neutral-300: #919aaf;
+  --color-neutral-400: #a2abbe;
+  --color-neutral-500: #b0b8cb;
+  --color-neutral-600: #c4cbda;
+  --color-neutral-700: #d2d8e5;
+  --color-neutral-800: #e2e5ed;
+  --color-neutral-900: #f2f4f8;
+  --ring: #b5adff;
+}
+:root[data-theme="dark"] {
+  --color-rose-50: #442630;
+  --color-rose-100: #442630;
+  --color-rose-200: #442630;
+  --color-rose-600: #ffb6c5;
+  --color-rose-700: #ffb6c5;
+  --color-rose-800: #ffb6c5;
+  --color-rose-900: #ffb6c5;
+}
+:root[data-theme="dark"] {
+  --color-amber-50: #42341e;
+  --color-amber-100: #42341e;
+  --color-amber-200: #42341e;
+  --color-amber-600: #ffda90;
+  --color-amber-700: #ffda90;
+  --color-amber-800: #ffda90;
+  --color-amber-900: #ffda90;
+}
+:root[data-theme="dark"] {
+  --color-emerald-50: #153931;
+  --color-emerald-100: #153931;
+  --color-emerald-200: #153931;
+  --color-emerald-600: #85e4c3;
+  --color-emerald-700: #85e4c3;
+  --color-emerald-800: #85e4c3;
+  --color-emerald-900: #85e4c3;
+}
+:root[data-theme="dark"] {
+  --color-blue-50: #1c3552;
+  --color-blue-100: #1c3552;
+  --color-blue-200: #1c3552;
+  --color-blue-600: #a0ceff;
+  --color-blue-700: #a0ceff;
+  --color-blue-800: #a0ceff;
+  --color-blue-900: #a0ceff;
+}
+:root[data-theme="dark"] {
+  --color-orange-50: #463020;
+  --color-orange-100: #463020;
+  --color-orange-200: #463020;
+  --color-orange-600: #ffc897;
+  --color-orange-700: #ffc897;
+  --color-orange-800: #ffc897;
+  --color-orange-900: #ffc897;
+}
+body {
+  background: var(--color-shell);
+  color: var(--color-ink);
+}
+button:enabled {
+  cursor: pointer;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.composer {
+  border-radius: 18px;
+  box-shadow: 0 3px 14px rgb(24 32 52 / 7%);
+}
+.composer:focus-within {
+  border-color: var(--ring);
+}
+.composer textarea:focus-visible {
+  outline: none;
+}
+.composer textarea {
+  field-sizing: content;
+  min-height: 3.4rem;
+}
+.bg-brand {
+  background: #5548c7;
+}
+.md-body a {
+  color: var(--color-brand);
+}
+.md-body blockquote {
+  color: var(--color-neutral-500);
+}
+.md-body {
+  overflow-x: auto;
+}
+[data-theme="dark"] .bg-black\/20,
+[data-theme="dark"] .bg-black\/30 {
+  background: rgb(0 0 0 / 60%);
+}
+@media (max-width: 767px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  button {
+    min-height: 36px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  border-radius: 10px;
+  background: #5548c7;
+  color: white;
+  font-weight: 550;
+  font-size: 14px;
+  padding: 12px 18px;
+  transition: background 150ms;
+}
+.primary:hover {
+  background: #473bb1;
+}
+.primary:disabled {
+  opacity: 0.65;
+}
+.setup label {
+  display: block;
+  font-size: 14px;
+  font-weight: 500;
+}
+.setup label span {
+  color: var(--color-neutral-500);
+  font-weight: 400;
+}
+.setup :is(input, textarea, select) {
+  margin-top: 6px;
+  display: block;
+  width: 100%;
+  background: var(--color-shell);
+  border: 1px solid color-mix(in srgb, var(--color-ink) 15%, transparent);
+  border-radius: 9px;
+  padding: 10px 12px;
+  font-weight: 400;
 }

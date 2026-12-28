@@ -1,3 +1,4 @@
+import { BudAvatar } from "./BudAvatar";
 import { CheckCircle2, CircleDot, Clock, ArrowRight } from "lucide-react";
 import type { Agent, TaskItem } from "../types";
 
@@ -9,22 +10,42 @@ interface Props {
 }
 
 const BUCKETS: { key: string; label: string; badgeClass: string }[] = [
-  { key: "needs_input", label: "Needs input", badgeClass: "text-amber-700 bg-amber-50" },
-  { key: "ready_for_review", label: "Ready for review", badgeClass: "text-emerald-700 bg-emerald-50" },
+  {
+    key: "needs_input",
+    label: "Needs input",
+    badgeClass: "text-amber-700 bg-amber-50",
+  },
+  {
+    key: "ready_for_review",
+    label: "Ready for review",
+    badgeClass: "text-emerald-700 bg-emerald-50",
+  },
   { key: "working", label: "Working", badgeClass: "text-blue-700 bg-blue-50" },
-  { key: "resolved", label: "Resolved", badgeClass: "text-neutral-500 bg-neutral-100" },
+  {
+    key: "resolved",
+    label: "Resolved",
+    badgeClass: "text-neutral-500 bg-neutral-100",
+  },
 ];
 
-export function TasksFeedView({ tasks, agents, onOpenAgent, onResolveTask }: Props) {
+export function TasksFeedView({
+  tasks,
+  agents,
+  onOpenAgent,
+  onResolveTask,
+}: Props) {
   const agentMap = new Map(agents.map((a) => [a.id, a]));
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#FAF9F7] px-8 py-8">
+    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-[#171717]">Active &amp; Up Next</h1>
+          <h1 className="text-xl font-semibold text-ink">
+            Active &amp; Up Next
+          </h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Background routines, pending approvals, and digests across your persistent companions.
+            Background routines, pending approvals, and digests across your
+            persistent Buds.
           </p>
         </div>
 
@@ -45,7 +66,7 @@ export function TasksFeedView({ tasks, agents, onOpenAgent, onResolveTask }: Pro
                 </div>
 
                 {items.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-black/10 bg-white/60 p-4 text-xs text-neutral-400">
+                  <div className="rounded-xl border border-dashed border-black/10 bg-surface/60 p-4 text-xs text-neutral-400">
                     Nothing in {bucket.label.toLowerCase()}.
                   </div>
                 ) : (
@@ -55,7 +76,7 @@ export function TasksFeedView({ tasks, agents, onOpenAgent, onResolveTask }: Pro
                       return (
                         <div
                           key={task.id}
-                          className="flex items-center justify-between gap-4 rounded-2xl border border-black/[0.06] bg-white px-4 py-3.5 shadow-2xs transition hover:border-black/[0.14]"
+                          className="flex items-center justify-between gap-4 rounded-xl border border-black/[0.06] bg-surface px-4 py-3.5 shadow-2xs transition hover:border-black/[0.14]"
                         >
                           <div className="flex items-center gap-3 min-w-0">
                             {bucket.key === "resolved" ? (
@@ -67,12 +88,12 @@ export function TasksFeedView({ tasks, agents, onOpenAgent, onResolveTask }: Pro
                             )}
                             <div className="min-w-0">
                               <div className="flex items-center gap-2">
-                                <p className="truncate text-sm font-medium text-[#171717]">
+                                <p className="truncate text-sm font-medium text-ink">
                                   {task.title}
                                 </p>
                                 {agent && (
                                   <span className="inline-flex items-center gap-1 rounded-full bg-neutral-100 px-2 py-0.5 text-[11px] text-neutral-600">
-                                    <span>{agent.avatarEmoji}</span>
+                                    <BudAvatar {...agent} size={20} />
                                     <span>{agent.name}</span>
                                   </span>
                                 )}
@@ -94,7 +115,7 @@ export function TasksFeedView({ tasks, agents, onOpenAgent, onResolveTask }: Pro
                             )}
                             <button
                               onClick={() => onOpenAgent(task.agentId)}
-                              className="inline-flex items-center gap-1 rounded-xl bg-[#171717] px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
+                              className="inline-flex items-center gap-1 rounded-xl bg-action px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800"
                             >
                               Open <ArrowRight className="h-3 w-3" />
                             </button>

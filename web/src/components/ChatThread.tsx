@@ -1,6 +1,10 @@
+import { BudAvatar } from "./BudAvatar";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  CalendarClock,
+  ListChecks,
+  NotebookPen,
   Check,
   Clock,
   PanelRightClose,
@@ -16,6 +20,8 @@ import type { Agent, Message, Run, RuntimeStatus } from "../types";
 
 interface Props {
   agent: Agent;
+  failedFirstTask?: string;
+  onDraftReceived?: () => void;
   messages: Message[];
   runtime: RuntimeStatus | null;
   inspectorOpen: boolean;
@@ -50,6 +56,8 @@ export function Markdown({ children }: { children: string }) {
 
 export function ChatThread({
   agent,
+  failedFirstTask,
+  onDraftReceived,
   messages,
   runtime,
   inspectorOpen,
@@ -62,13 +70,34 @@ export function ChatThread({
   activityNotes,
   onCancelRun,
 }: Props) {
-  const [input, setInput] = useState("");
+  const draftKey = "openbud.draft." + agent.id;
+  const [input, setInput] = useState(
+    () => sessionStorage.getItem(draftKey) ?? "",
+  );
+  useEffect(() => {
+    if (!failedFirstTask) return;
+    setInput((prev) =>
+      prev ? failedFirstTask + "\n" + prev : failedFirstTask,
+    );
+    onDraftReceived?.();
+  }, [failedFirstTask, onDraftReceived]);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (input) sessionStorage.setItem(draftKey, input);
+    else sessionStorage.removeItem(draftKey);
+  }, [input, draftKey]);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    bottomRef.current?.scrollIntoView({
+      behavior:
+        streamingText ||
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          ? "instant"
+          : "smooth",
+    });
   }, [messages.length, agent.id, streamingText]);
 
   const handleSend = async () => {
@@ -78,7 +107,9 @@ export function ChatThread({
     setSendError(null);
     try {
       await onSendMessage(trimmed);
-      setInput("");
+      if (sessionStorage.getItem(draftKey) === input)
+        sessionStorage.removeItem(draftKey);
+      setInput((current) => (current === input ? "" : current));
     } catch (e) {
       // Keep the draft intact so nothing the user typed is lost.
       setSendError(e instanceof Error ? e.message : String(e));
@@ -96,20 +127,16 @@ export function ChatThread({
         : "Working";
 
   return (
-    <div className="flex flex-1 flex-col bg-white min-w-0">
+    <div className="flex flex-1 flex-col bg-surface min-w-0">
       {/* Header */}
-      <header className="flex items-center justify-between border-b border-black/[0.06] px-6 py-3.5">
+      <header className="flex items-center justify-between border-b border-black/[0.06] px-4 sm:px-6 py-3.5">
         <div className="flex items-center gap-3 min-w-0">
-          <div
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-base shadow-xs"
-            style={{ backgroundColor: `${agent.avatarColor}20`, color: agent.avatarColor }}
-            aria-hidden="true"
-          >
-            {agent.avatarEmoji}
-          </div>
+          <BudAvatar {...agent} />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h2 className="truncate text-[15px] font-semibold text-[#171717]">{agent.name}</h2>
+              <h2 className="truncate text-[15px] font-semibold text-ink">
+                {agent.name}
+              </h2>
               {runStatusLabel && (
                 <span
                   className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -120,7 +147,9 @@ export function ChatThread({
                 >
                   <span
                     className={`h-1.5 w-1.5 animate-pulse rounded-full ${
-                      activeRun?.status === "waiting_approval" ? "bg-amber-600" : "bg-blue-600"
+                      activeRun?.status === "waiting_approval"
+                        ? "bg-amber-600"
+                        : "bg-blue-600"
                     }`}
                   />
                   {runStatusLabel}
@@ -153,22 +182,24 @@ export function ChatThread({
                 runtime?.opencodeConnected ? "bg-emerald-500" : "bg-rose-500"
               }`}
             />
-            {runtime?.opencodeConnected ? "OpenCode Live" : "OpenCode Unreachable"}
+            {runtime?.opencodeConnected
+              ? "OpenCode Live"
+              : "OpenCode Unreachable"}
           </span>
 
           <button
             onClick={() => void onTriggerDream()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.08] bg-surface px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
             title="Consolidate recent conversations into this agent's long-term memory"
-            aria-label="Run memory consolidation (dreaming)"
+            aria-label="Consolidate memory"
           >
-            <Sparkles className="h-3.5 w-3.5 text-[#7C5CFF]" />
-            Dream
+            <Sparkles className="h-3.5 w-3.5 text-brand" />
+            <span className="hidden sm:inline">Consolidate</span>
           </button>
 
           <button
             onClick={onToggleInspector}
-            className="inline-flex items-center rounded-lg border border-black/[0.08] bg-white p-1.5 text-neutral-500 transition hover:bg-neutral-50 hover:text-neutral-800"
+            className="inline-flex items-center rounded-lg border border-black/[0.08] bg-surface p-1.5 text-neutral-500 transition hover:bg-neutral-50 hover:text-neutral-800"
             title={inspectorOpen ? "Hide inspector" : "Show inspector"}
             aria-label={inspectorOpen ? "Hide inspector" : "Show inspector"}
             aria-expanded={inspectorOpen}
@@ -183,18 +214,56 @@ export function ChatThread({
       </header>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-6 py-6">
+      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
         <div className="mx-auto flex max-w-2xl flex-col gap-4">
-          {messages.length === 0 && (
-            <div className="rounded-2xl border border-dashed border-black/10 bg-[#FAF9F7] p-8 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-white text-2xl shadow-xs">
-                {agent.avatarEmoji}
-              </div>
-              <p className="text-sm font-medium text-neutral-800">
-                Start a conversation with {agent.name}
+          {messages.length === 0 && !activeRun && (
+            <section className="mx-auto w-full max-w-md pt-[clamp(1rem,12vh,9rem)]">
+              <p className="text-sm font-medium text-brand">{agent.name}</p>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight">
+                Where shall we start?
+              </h1>
+              <p className="mt-2 text-sm leading-6 text-neutral-500">
+                Share a priority or set up a routine. Scheduled work continues
+                while the OpenBud server runs, even with this tab closed.
               </p>
-              <p className="mt-1 text-xs text-neutral-500">{agent.role}</p>
-            </div>
+              <div className="mt-6 divide-y divide-black/10 border-y border-black/10">
+                {(
+                  [
+                    [
+                      ListChecks,
+                      "Plan my day",
+                      "Help me prioritize these tasks for today: ",
+                    ],
+                    [
+                      NotebookPen,
+                      "Review my preferences",
+                      "Summarize my saved preferences. Flag any gaps without guessing.",
+                    ],
+                    [CalendarClock, "Open goals and routines", ""],
+                  ] as const
+                ).map(([Icon, label, prompt]) => (
+                  <button
+                    key={label}
+                    className="flex w-full items-center gap-3 py-3 text-left text-sm font-medium hover:text-brand"
+                    onClick={() => {
+                      if (!prompt) {
+                        if (!inspectorOpen) onToggleInspector();
+                        else
+                          document
+                            .querySelector<HTMLElement>("#Bud-details")
+                            ?.focus();
+                        return;
+                      }
+                      setInput((current) => current || prompt);
+                      editor.current?.focus();
+                    }}
+                  >
+                    <Icon size={17} className="text-brand" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </section>
           )}
 
           {messages.map((msg) => {
@@ -207,14 +276,14 @@ export function ChatThread({
                 className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
               >
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-[14px] leading-relaxed ${
+                  className={`max-w-[85%] rounded-xl px-4 py-2.5 text-[14px] leading-relaxed ${
                     isUser
-                      ? "bg-[#171717] text-white rounded-br-md whitespace-pre-wrap"
+                      ? "bg-action text-white rounded-br-md whitespace-pre-wrap"
                       : isError
                         ? "bg-rose-50 text-rose-800 border border-rose-200 rounded-bl-md whitespace-pre-wrap"
                         : isCancelled
                           ? "bg-neutral-100 text-neutral-600 rounded-bl-md whitespace-pre-wrap"
-                          : "bg-[#F3F2EF] text-[#171717] rounded-bl-md"
+                          : "text-ink !px-0"
                   }`}
                   role={isError ? "alert" : undefined}
                 >
@@ -227,26 +296,33 @@ export function ChatThread({
 
                 {(msg.cardType === "digest" || msg.cardType === "routine") &&
                   msg.cardPayload && (
-                    <div className="mt-2 w-full max-w-[85%] rounded-2xl border border-black/[0.07] bg-white p-4 shadow-xs">
+                    <div className="mt-2 w-full max-w-[85%] rounded-xl border border-black/[0.07] bg-surface p-4 shadow-xs">
                       <div className="flex items-center gap-2 text-xs font-semibold text-neutral-800">
-                        <Clock className="h-3.5 w-3.5 text-[#7C5CFF]" />
-                        <span>{String(msg.cardPayload.title ?? "Summary")}</span>
+                        <Clock className="h-3.5 w-3.5 text-brand" />
+                        <span>
+                          {String(msg.cardPayload.title ?? "Summary")}
+                        </span>
                       </div>
                       {Array.isArray(msg.cardPayload.items) && (
                         <ul className="mt-2 space-y-1.5 text-xs text-neutral-600">
-                          {(msg.cardPayload.items as string[]).map((item, idx) => (
-                            <li key={idx} className="flex items-start gap-2">
-                              <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-neutral-400" />
-                              <span>{item}</span>
-                            </li>
-                          ))}
+                          {(msg.cardPayload.items as string[]).map(
+                            (item, idx) => (
+                              <li key={idx} className="flex items-start gap-2">
+                                <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-neutral-400" />
+                                <span>{item}</span>
+                              </li>
+                            ),
+                          )}
                         </ul>
                       )}
                     </div>
                   )}
 
                 {msg.cardType === "approval" && msg.cardPayload && (
-                  <ApprovalCard payload={msg.cardPayload} onResolve={onResolveApproval} />
+                  <ApprovalCard
+                    payload={msg.cardPayload}
+                    onResolve={onResolveApproval}
+                  />
                 )}
               </div>
             );
@@ -255,7 +331,7 @@ export function ChatThread({
           {/* Live streaming preview for the active run */}
           {activeRun && (
             <div className="flex flex-col items-start" aria-live="polite">
-              <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-dashed border-black/15 bg-[#FBFAF8] px-4 py-2.5 text-[14px] leading-relaxed text-[#171717]">
+              <div className="max-w-[85%] rounded-xl rounded-bl-md border border-dashed border-black/15 bg-shell px-4 py-2.5 text-[14px] leading-relaxed text-ink">
                 {streamingText ? (
                   <Markdown>{streamingText}</Markdown>
                 ) : (
@@ -289,26 +365,34 @@ export function ChatThread({
       </div>
 
       {/* Composer */}
-      <div className="border-t border-black/[0.06] bg-white px-6 py-4">
+      <div className="bg-surface px-4 sm:px-6 pb-6 pt-2">
         {sendError && (
-          <p role="alert" className="mx-auto mb-2 max-w-2xl text-xs text-rose-700">
+          <p
+            role="alert"
+            className="mx-auto mb-2 max-w-2xl text-xs text-rose-700"
+          >
             Couldn’t send: {sendError} — your draft is preserved below.
           </p>
         )}
-        <div className="mx-auto flex max-w-2xl items-end gap-2 rounded-2xl border border-black/10 bg-[#FAF9F7] p-2 transition focus-within:border-black/25 focus-within:bg-white">
+        <div className="mx-auto flex max-w-2xl items-end gap-2 rounded-xl composer border border-black/15 bg-surface p-3 transition focus-within:border-black/25 focus-within:bg-surface">
           <textarea
-            rows={1}
+            ref={editor}
+            rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing
+              ) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
             placeholder={`Message ${agent.name}...`}
             aria-label={`Message ${agent.name}`}
-            className="max-h-36 flex-1 resize-none bg-transparent px-2.5 py-1.5 text-[14px] text-[#171717] placeholder:text-neutral-400 focus:outline-none"
+            className="min-w-0 max-h-36 flex-1 resize-none bg-transparent px-2.5 py-1.5 text-[14px] text-ink placeholder:text-neutral-400 focus:outline-none"
           />
           {activeRun && (
             <button
@@ -324,7 +408,7 @@ export function ChatThread({
           <button
             onClick={() => void handleSend()}
             disabled={!input.trim() || sending}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#171717] text-white transition hover:bg-neutral-800 disabled:opacity-30"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand text-white transition hover:opacity-90 disabled:opacity-30"
             title="Send message"
             aria-label="Send message"
           >
@@ -334,8 +418,8 @@ export function ChatThread({
         {activeRun && (
           <p className="mx-auto mt-1.5 max-w-2xl text-[11px] text-neutral-400">
             {activeRun.kind === "routine"
-              ? "A scheduled routine is running for this companion."
-              : "This companion is working on your last message."}{" "}
+              ? "A scheduled routine is running for this Bud."
+              : "This Bud is working on your last message."}{" "}
             You can keep typing — new messages queue behind it.
           </p>
         )}
@@ -357,14 +441,16 @@ function ApprovalCard({
   const description = String(payload.description ?? "");
 
   return (
-    <div className="mt-2 w-full max-w-[85%] rounded-2xl border border-black/[0.08] bg-white p-4 shadow-xs">
+    <div className="mt-2 w-full max-w-[85%] rounded-xl border border-black/[0.08] bg-surface p-4 shadow-xs">
       <div className="flex items-start gap-2.5">
         <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600">
           <ShieldAlert className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-neutral-900">{title}</p>
-          <p className="mt-1 text-xs leading-relaxed text-neutral-500">{description}</p>
+          <p className="mt-1 text-xs leading-relaxed text-neutral-500">
+            {description}
+          </p>
         </div>
       </div>
 
@@ -372,14 +458,14 @@ function ApprovalCard({
         <div className="mt-3.5 flex items-center gap-2">
           <button
             onClick={() => void onResolve(approvalId, false)}
-            className="flex-1 rounded-xl border border-black/[0.1] bg-white px-3 py-2 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
+            className="flex-1 rounded-xl border border-black/[0.1] bg-surface px-3 py-2 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
             aria-label={`Deny: ${title}`}
           >
             Not now
           </button>
           <button
             onClick={() => void onResolve(approvalId, true)}
-            className="flex-1 rounded-xl bg-[#171717] px-3 py-2 text-xs font-medium text-white transition hover:bg-neutral-800"
+            className="flex-1 rounded-xl bg-action px-3 py-2 text-xs font-medium text-white transition hover:bg-neutral-800"
             aria-label={`Approve: ${title}`}
           >
             Allow
@@ -393,7 +479,7 @@ function ApprovalCard({
             </span>
           ) : status === "expired" ? (
             <span className="inline-flex items-center gap-1 text-neutral-500">
-              <Clock className="h-3.5 w-3.5" /> Expired — agent told to skip
+              <Clock className="h-3.5 w-3.5" /> Expired — Bud told to skip
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 text-neutral-500">

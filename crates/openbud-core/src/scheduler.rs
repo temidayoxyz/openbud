@@ -22,7 +22,7 @@ pub fn compute_next_run(
             schedule_time.and_then(parse_hhmm),
         ) {
             let local_from = from.with_timezone(&tz_name);
-            for add_days in [0i64, 1] {
+            for add_days in 0i64..=2 {
                 let date = local_from.date_naive() + Duration::days(add_days);
                 if let Some(dt) = tz_name
                     .with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0)
@@ -36,10 +36,10 @@ pub fn compute_next_run(
             }
         }
     }
-    from + Duration::seconds(interval_seconds.max(60))
+    from + Duration::seconds(interval_seconds.clamp(60, 315_360_000))
 }
 
-fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
     let (h, m) = s.trim().split_once(':')?;
     let hour: u32 = h.parse().ok()?;
     let minute: u32 = m.trim().parse().ok()?;
@@ -84,7 +84,7 @@ pub fn spawn_scheduler(engine: OpenBudEngine) {
                         if engine
                             .db
                             .has_active_routine_run(&routine.id)
-                            .unwrap_or(false)
+                            .unwrap_or(true)
                         {
                             info!("Skipping routine {} — a run is already active", routine.id);
                             continue;
@@ -108,6 +108,20 @@ mod tests {
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    }
+
+    #[test]
+    fn tomorrow_dst_gap_skips_to_next_local_day() {
+        assert_eq!(
+            compute_next_run(
+                "daily",
+                3600,
+                Some("02:30"),
+                Some("America/New_York"),
+                utc(2026, 3, 7, 20, 0)
+            ),
+            utc(2026, 3, 9, 6, 30)
+        );
     }
 
     #[test]

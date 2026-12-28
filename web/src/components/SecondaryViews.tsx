@@ -1,5 +1,12 @@
+import { api } from "../api";
 import { useEffect, useMemo, useState } from "react";
-import { FileText, Save, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  FileText,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
 import type { AuditLog, MemoryFile, RuntimeStatus } from "../types";
 
 type Scope = "agent" | "user";
@@ -20,7 +27,7 @@ export function MemoryView({
     name: string,
     scope: Scope,
     agentId: string | undefined,
-    content: string
+    content: string,
   ) => Promise<void>;
   onTriggerDream: (agentId: string) => Promise<void>;
 }) {
@@ -29,18 +36,15 @@ export function MemoryView({
   const files = scope === "agent" ? agentFiles : userFiles;
   const activeFile = useMemo(
     () => files.find((f) => f.name === selected) ?? files[0],
-    [files, selected]
+    [files, selected],
   );
-  const [draft, setDraft] = useState<string>("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
+  const key = [scope, scope === "agent" ? agentId : "", activeFile?.name].join(
+    "/",
+  );
+  const draft = drafts[key] ?? activeFile?.content ?? "";
   const dirty = draft !== (activeFile?.content ?? "");
-
-  // Resync the draft when the underlying file changes externally (e.g. a
-  // dreaming pass) — but never clobber unsaved typing.
-  useEffect(() => {
-    if (!dirty) setDraft(activeFile?.content ?? "");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFile?.name, activeFile?.scope, activeFile?.updatedAt]);
 
   const handleSave = async () => {
     if (!activeFile) return;
@@ -50,7 +54,7 @@ export function MemoryView({
         activeFile.name,
         scope,
         scope === "agent" ? agentId : undefined,
-        draft
+        draft,
       );
     } finally {
       setSaving(false);
@@ -58,20 +62,23 @@ export function MemoryView({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#FAF9F7] px-8 py-8">
+    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-4xl">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-[#171717]">Persistent Memory</h1>
+            <h1 className="text-xl font-semibold text-ink">
+              Persistent Memory
+            </h1>
             <p className="mt-1 text-sm text-neutral-500">
-              {agentName}&rsquo;s scoped memory plus shared user knowledge. Prompts receive a
-              ranked, bounded selection — edits here take effect on the next turn.
+              {agentName}&rsquo;s scoped memory plus shared user knowledge.
+              Prompts receive a ranked, bounded selection — edits here take
+              effect on the next turn.
             </p>
           </div>
           {scope === "agent" && (
             <button
               onClick={() => void onTriggerDream(agentId)}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#171717] px-4 py-2 text-xs font-medium text-white hover:bg-neutral-800"
+              className="inline-flex items-center gap-2 rounded-xl bg-action px-4 py-2 text-xs font-medium text-white hover:bg-neutral-800"
             >
               <Sparkles className="h-3.5 w-3.5 text-[#A78BFA]" />
               Run Dreaming Pass
@@ -79,11 +86,15 @@ export function MemoryView({
           )}
         </div>
 
-        <div className="mb-4 inline-flex rounded-xl border border-black/[0.08] bg-white p-1" role="tablist" aria-label="Memory scope">
+        <div
+          className="mb-4 inline-flex rounded-xl border border-black/[0.08] bg-surface p-1"
+          role="tablist"
+          aria-label="Memory scope"
+        >
           {(
             [
               ["agent", `${agentName} (scoped)`],
-              ["user", "Shared (all companions)"],
+              ["user", "Shared (all Buds)"],
             ] as [Scope, string][]
           ).map(([value, label]) => (
             <button
@@ -93,11 +104,10 @@ export function MemoryView({
               onClick={() => {
                 setScope(value);
                 setSelected("profile.md");
-                setDraft("");
               }}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 scope === value
-                  ? "bg-[#171717] text-white"
+                  ? "bg-action text-white"
                   : "text-neutral-600 hover:bg-black/[0.04]"
               }`}
             >
@@ -113,45 +123,46 @@ export function MemoryView({
                 key={`${f.scope}:${f.name}`}
                 onClick={() => {
                   setSelected(f.name);
-                  setDraft(f.content);
                 }}
                 className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium transition ${
                   activeFile?.name === f.name
-                    ? "border border-black/[0.08] bg-white shadow-xs text-[#171717]"
+                    ? "border border-black/[0.08] bg-surface shadow-xs text-ink"
                     : "text-neutral-600 hover:bg-black/[0.04]"
                 }`}
                 aria-pressed={activeFile?.name === f.name}
               >
-                <FileText className="h-3.5 w-3.5 text-[#7C5CFF]" />
+                <FileText className="h-3.5 w-3.5 text-brand" />
                 <span>{f.name}</span>
               </button>
             ))}
             <p className="px-1 pt-1 text-[11px] leading-relaxed text-neutral-400">
-              Agent-scoped files are only ever injected into {agentName}&rsquo;s prompts.
-              Shared files go to every companion.
+              Agent-scoped files are only ever injected into {agentName}&rsquo;s
+              prompts. Shared files go to every Bud.
             </p>
           </div>
 
-          <div className="rounded-2xl border border-black/[0.08] bg-white p-4 shadow-xs md:col-span-3">
+          <div className="rounded-xl border border-black/[0.08] bg-surface p-4 shadow-xs md:col-span-3">
             <div className="mb-3 flex items-center justify-between">
               <span className="font-mono text-xs font-semibold text-neutral-700">
-                {scope === "agent" ? `memory/agents/${agentId}` : "memory"}/{activeFile?.name}
+                {scope === "agent" ? `memory/agents/${agentId}` : "memory"}/
+                {activeFile?.name}
               </span>
               <button
                 onClick={() => void handleSave()}
-                disabled={saving || !dirty}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#171717] px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                disabled={saving || !activeFile || !dirty}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-action px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
               >
                 <Save className="h-3.5 w-3.5" />
                 {saving ? "Saving..." : dirty ? "Save changes" : "Saved"}
               </button>
             </div>
             <textarea
+              disabled={!activeFile}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => setDrafts({ ...drafts, [key]: e.target.value })}
               rows={16}
               aria-label={`Edit ${activeFile?.name ?? "memory file"}`}
-              className="w-full rounded-xl border border-black/[0.08] bg-[#FAF9F7] p-3.5 font-mono text-xs leading-relaxed text-neutral-800 focus:border-black/25 focus:outline-none"
+              className="w-full rounded-xl border border-black/[0.08] bg-shell p-3.5 font-mono text-xs leading-relaxed text-neutral-800 focus:border-black/25 focus:outline-none"
             />
             {activeFile && (
               <p className="mt-2 text-[11px] text-neutral-400">
@@ -168,17 +179,17 @@ export function MemoryView({
 
 export function AuditView({ logs }: { logs: AuditLog[] }) {
   return (
-    <div className="flex-1 overflow-y-auto bg-[#FAF9F7] px-8 py-8">
+    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-[#171717]">Audit Trail</h1>
+          <h1 className="text-xl font-semibold text-ink">Audit Trail</h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Safety-relevant events: turns, failures, approvals, kill-switch changes, memory
-            consolidation, and recovery.
+            Safety-relevant events: turns, failures, approvals, kill-switch
+            changes, memory consolidation, and recovery.
           </p>
         </div>
         {logs.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-black/10 bg-white/60 p-8 text-center text-sm text-neutral-500">
+          <div className="rounded-xl border border-dashed border-black/10 bg-surface/60 p-8 text-center text-sm text-neutral-500">
             No audit events yet.
           </div>
         ) : (
@@ -188,21 +199,25 @@ export function AuditView({ logs }: { logs: AuditLog[] }) {
               return (
                 <div
                   key={log.id}
-                  className="flex items-center justify-between gap-4 rounded-2xl border border-black/[0.06] bg-white px-4 py-3 shadow-2xs"
+                  className="flex items-center justify-between gap-4 rounded-xl border border-black/[0.06] bg-surface px-4 py-3 shadow-2xs"
                 >
                   <div className="flex min-w-0 items-start gap-2.5">
                     {failed ? (
                       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
                     ) : (
-                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#7C5CFF]" />
+                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
                     )}
                     <div className="min-w-0">
-                      <p className="text-xs font-medium text-neutral-900">{log.summary}</p>
+                      <p className="text-xs font-medium text-neutral-900">
+                        {log.summary}
+                      </p>
                       <p className="mt-0.5 font-mono text-[10px] uppercase tracking-wide text-neutral-400">
                         {log.eventType}
                       </p>
                       {log.details && (
-                        <p className="mt-0.5 truncate text-[11px] text-neutral-500">{log.details}</p>
+                        <p className="mt-0.5 truncate text-[11px] text-neutral-500">
+                          {log.details}
+                        </p>
                       )}
                     </div>
                   </div>
@@ -234,32 +249,40 @@ export function SettingsView({
   const rows: [string, string][] = [
     ["OpenCode endpoint", runtime?.opencodeUrl ?? "—"],
     ["OpenCode version", runtime?.opencodeVersion ?? "unknown"],
-    [
-      "Connection",
-      runtime?.opencodeConnected ? "Live" : "Unreachable",
-    ],
+    ["Connection", runtime?.opencodeConnected ? "Live" : "Unreachable"],
     ["Last error", runtime?.lastError ?? "none"],
     ["Workspace directory", runtime?.workspaceDir ?? "—"],
     ["Data directory", runtime?.dataDir ?? "—"],
   ];
   return (
-    <div className="flex-1 overflow-y-auto bg-[#FAF9F7] px-8 py-8">
+    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-[#171717]">Settings & Diagnostics</h1>
+          <h1 className="text-xl font-semibold text-ink">
+            Settings & Diagnostics
+          </h1>
           <p className="mt-1 text-sm text-neutral-500">
             Local runtime state. The API token for this launch lives at{" "}
-            <span className="font-mono text-xs">api-token.txt</span> inside the data directory;
-            the embedded UI fetches it same-origin automatically.
+            <span className="font-mono text-xs">api-token.txt</span> inside the
+            data directory; the embedded UI fetches it same-origin
+            automatically.
           </p>
         </div>
 
-        <div className="rounded-2xl border border-black/[0.06] bg-white shadow-2xs">
+        <div className="rounded-xl border border-black/[0.06] bg-surface shadow-2xs">
           <dl className="divide-y divide-black/[0.05]">
             {rows.map(([label, value]) => (
-              <div key={label} className="flex items-center justify-between gap-6 px-5 py-3.5">
-                <dt className="text-xs font-medium text-neutral-500">{label}</dt>
-                <dd className="truncate font-mono text-xs text-neutral-800" title={value}>
+              <div
+                key={label}
+                className="flex items-center justify-between gap-6 px-5 py-3.5"
+              >
+                <dt className="text-xs font-medium text-neutral-500">
+                  {label}
+                </dt>
+                <dd
+                  className="truncate font-mono text-xs text-neutral-800"
+                  title={value}
+                >
                   {value}
                 </dd>
               </div>
@@ -273,9 +296,9 @@ export function SettingsView({
             className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-medium transition ${
               runtime?.killSwitchPaused
                 ? "bg-rose-100 text-rose-800 hover:bg-rose-200"
-                : "bg-[#171717] text-white hover:bg-neutral-800"
+                : "bg-action text-white hover:bg-neutral-800"
             }`}
-            aria-label={runtime?.killSwitchPaused ? "Resume background routines" : "Pause background routines (kill switch)"}
+            aria-pressed={!!runtime?.killSwitchPaused}
           >
             <ShieldAlert className="h-3.5 w-3.5" />
             {runtime?.killSwitchPaused
@@ -284,16 +307,103 @@ export function SettingsView({
           </button>
           <button
             onClick={() => void onRefreshRuntime()}
-            className="inline-flex items-center gap-2 rounded-xl border border-black/[0.1] bg-white px-4 py-2 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
+            className="inline-flex items-center gap-2 rounded-xl border border-black/[0.1] bg-surface px-4 py-2 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
           >
             Re-probe OpenCode now
           </button>
         </div>
         <p className="mt-3 max-w-xl text-[11px] leading-relaxed text-neutral-400">
-          The kill switch blocks new autonomous (scheduled/triggered) runs. Conversations you
-          start manually keep working; already-running work finishes its current turn.
+          The kill switch blocks new autonomous (scheduled/triggered) runs.
+          Conversations you start manually keep working. Running work finishes
+          its current turn.
         </p>
+        <McpSettings />
       </div>
     </div>
+  );
+}
+
+function McpSettings() {
+  const [servers, setServers] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  async function refresh(name?: string, enabled?: boolean) {
+    setBusy(true);
+    setError("");
+    try {
+      setServers(await api.mcp(name, enabled));
+    } catch (e) {
+      setServers({});
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    void refresh();
+  }, []);
+  return (
+    <section className="mt-8 border-t border-black/10 pt-5">
+      <div className="flex items-center justify-between">
+        <h2 className="text-base font-semibold">MCP servers</h2>
+        <button
+          className="text-sm font-medium text-brand"
+          disabled={busy}
+          onClick={() => void refresh()}
+        >
+          Refresh
+        </button>
+      </div>
+      <p className="my-2 text-sm text-neutral-500">
+        For the default workspace. Connecting can start a local tool or contact
+        a remote server. Only connect services you trust.
+      </p>
+      {busy ? (
+        <p role="status" className="text-sm">
+          Checking OpenCode…
+        </p>
+      ) : error ? (
+        <p role="alert" className="text-sm text-rose-700">
+          {error}
+        </p>
+      ) : !Object.keys(servers).length ? (
+        <p className="text-sm text-neutral-600">
+          No servers reported. Configure them in{" "}
+          <a
+            className="text-brand underline"
+            href="https://opencode.ai/docs/mcp-servers/"
+            target="_blank"
+            rel="noreferrer"
+          >
+            OpenCode
+          </a>
+          .
+        </p>
+      ) : (
+        Object.entries(servers).map(([name, status]) => (
+          <div
+            key={name}
+            className="flex items-center justify-between gap-2 border-b border-black/10 py-3 text-sm"
+          >
+            <p className="min-w-0 break-words font-medium">
+              {name}{" "}
+              <span className="ml-2 text-neutral-500">
+                {status.replaceAll("_", " ")}
+              </span>
+            </p>
+            {status.startsWith("needs_") ? (
+              <span>Sign in via OpenCode</span>
+            ) : (
+              <button
+                className="text-brand"
+                onClick={() => void refresh(name, status !== "connected")}
+              >
+                {status === "connected" ? "Disconnect" : "Connect"}
+              </button>
+            )}
+          </div>
+        ))
+      )}
+    </section>
   );
 }
