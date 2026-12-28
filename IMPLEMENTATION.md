@@ -18,11 +18,11 @@ Baseline had 24 passing Rust tests and 3 passing web tests, yet the installed CL
 |---|---|
 | Rust format, locked Clippy with warnings denied, locked release build | Passed on Linux x86-64 |
 | Rust workspace | 31 passed, including six loopback integration cases. Covers permission decisions, consolidation, scheduling, failures, retries, admission, DST, migration, profile editing and interrupted boot recovery. |
-| Web | TypeScript and Vite production build passed. 6 Vitest cases passed. Main JS bundle 149.00 kB gzip. npm was used for local dependency installation without replacing the project's pnpm lockfile. |
+| Web | TypeScript and Vite production build passed. 6 Vitest cases passed. Main JS bundle 98.30 kB gzip with the Markdown renderer loaded separately (51.33 kB gzip). npm was used for local dependency installation without replacing the project's pnpm lockfile. |
 | Release API | qa/runtime_smoke.py passed. A new install returned zero agents, tasks, routines, approvals and runs. Missing token returned 401. Foreign Origin and non-loopback Host returned 403. |
 | Real OpenCode 1.19.6 with local model fixture | Passed streamed Unicode, a server restart, identical chat session ID, saved memory in model requests, a 60-second routine without a browser, and preservation of the personal session after that routine. The fixture produced deterministic text. This does not measure reasoning or real account readiness. |
-| Chromium | Tested first launch, creation, first task, profile color and avatar edit, reload, memory save, primary navigation, themes, and local test MCP connect and disconnect. Inspected desktop and mobile screenshots. At 375 px there was no document overflow on the checked chat. |
-| Accessibility | axe-core 4.14.1 with WCAG 2.0 and 2.1 A/AA tags reported zero violations on welcome, connection, avatar selection and all six main views in the final sampled states. Both themes were scanned for the main views. No screen-reader certification. |
+| Chromium | Tested first launch, creation, first task, profile color and avatar edit, reload, memory save, primary navigation, themes, keyboard search, message focus, downloaded transcript contents, and local test MCP connect and disconnect. Inspected desktop and mobile screenshots. At 375 px there was no document overflow on the checked chat. |
+| Accessibility | axe-core 4.14.1 with WCAG 2.0 and 2.1 A/AA tags reported zero violations on welcome, connection, avatar selection and all six main views in the final sampled states. Both themes were scanned for the main views. The rebrand passed 21 sampled states including phone and desktop history. No screen-reader certification. |
 | Performance | One warm local browser observation reached rendered chat in roughly 420 ms. No load or soak benchmark. |
 
 ## Follow-up delivery

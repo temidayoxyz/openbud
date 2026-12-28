@@ -51,7 +51,7 @@ function renderThread(onSendMessage: (content: string) => Promise<void>) {
       onToggleInspector={vi.fn()}
       onSendMessage={onSendMessage}
       onResolveApproval={vi.fn().mockResolvedValue(undefined)}
-      onTriggerDream={vi.fn().mockResolvedValue(undefined)}
+      onHistory={vi.fn()}
       activeRun={null}
       streamingText=""
       activityNotes={[]}
@@ -99,7 +99,7 @@ describe("ChatThread composer reliability", () => {
         onToggleInspector={vi.fn()}
         onSendMessage={vi.fn().mockResolvedValue(undefined)}
         onResolveApproval={vi.fn().mockResolvedValue(undefined)}
-        onTriggerDream={vi.fn().mockResolvedValue(undefined)}
+        onHistory={vi.fn()}
         activeRun={{
           id: "run-1",
           agentId: "a1",

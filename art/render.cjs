@@ -125,14 +125,22 @@ for (const [name, path] of Object.entries(shapes)) {
     c.fill();
   }
   save(canvas, "buds/" + name);
-  if (name === "Pip") {
+  if (name === "Miso") {
+    // Match the Mint swatch and tilt the whole silhouette, including its eyes.
+    const mark = createCanvas(768, 768);
+    const brush = mark.getContext("2d");
+    brush.translate(384, 384);
+    brush.rotate(-0.12);
+    brush.filter = "hue-rotate(-95deg) brightness(112%)";
+    brush.drawImage(canvas, -450, -450, 900, 900);
+    save(mark, "openbud");
     const icon = createCanvas(1024, 1024),
       ic = icon.getContext("2d");
     ic.fillStyle = "#12101f";
     ic.beginPath();
     ic.roundRect(25, 25, 974, 974, 227);
     ic.fill();
-    ic.drawImage(canvas, 83, 83, 858, 858);
+    ic.drawImage(mark, 94, 94, 836, 836);
     fs.writeFileSync(
       process.argv[2] || "openbud-icon.png",
       icon.toBuffer("image/png"),

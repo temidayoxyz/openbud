@@ -92,6 +92,7 @@ export default function App() {
 
   const [search, setSearch] = useState("");
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [historyOpen, showHistory] = useState(false);
   const [menu, setMenu] = useState(false);
   const [connected, setConnected] = useState(false);
   const [dark, setDark] = useState(() => {
@@ -103,6 +104,22 @@ export default function App() {
   }, [dark]);
   useEffect(() => {
     function close(e: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === "k" &&
+        document.querySelector(".conversation")
+      ) {
+        e.preventDefault();
+        setMenu(false);
+        setInspectorOpen(true);
+        showHistory(true);
+        requestAnimationFrame(() =>
+          document
+            .querySelector<HTMLInputElement>(".past-search input")
+            ?.focus(),
+        );
+      }
       if (e.key === "Escape") {
         setMenu(false);
         setInspectorOpen(false);
@@ -641,36 +658,36 @@ export default function App() {
         <div className="flex items-center justify-between px-4 pt-4 pb-2">
           <div className="flex items-center gap-2">
             <div className="wordmark">
-              <img width="30" alt="" src="/buds/Pip.webp" />
+              <img width="30" alt="" src="/openbud.webp" />
               OpenBud
             </div>
           </div>
 
-          <button
-            onClick={() => void handleToggleKillSwitch()}
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-              runtime?.killSwitchPaused
-                ? "bg-rose-100 text-rose-700 hover:bg-rose-200"
-                : "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-            }`}
-            title="Global kill switch for background routines"
-            aria-label={
-              runtime?.killSwitchPaused
-                ? "Paused — resume routines"
-                : "Pause all background routines (kill switch)"
-            }
-            aria-pressed={!!runtime?.killSwitchPaused}
-          >
-            {runtime?.killSwitchPaused ? (
-              <>
-                <PlayCircle className="h-3.5 w-3.5" /> Paused
-              </>
-            ) : (
-              <>
-                <PauseCircle className="h-3.5 w-3.5" /> Routines
-              </>
-            )}
-          </button>
+          {(routines.length > 0 || runtime?.killSwitchPaused) && (
+            <button
+              onClick={() => void handleToggleKillSwitch()}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                runtime?.killSwitchPaused
+                  ? "bg-rose-100 text-rose-700 hover:bg-rose-200"
+                  : "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+              }`}
+              title="Pause or resume all routines"
+              aria-label={
+                runtime?.killSwitchPaused ? "Resume routines" : "Pause routines"
+              }
+              aria-pressed={!!runtime?.killSwitchPaused}
+            >
+              {runtime?.killSwitchPaused ? (
+                <>
+                  <PlayCircle className="h-3.5 w-3.5" /> Resume
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="h-3.5 w-3.5" /> Pause
+                </>
+              )}
+            </button>
+          )}
         </div>
 
         <div className="px-3 py-2">
@@ -679,7 +696,7 @@ export default function App() {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search Buds..."
+              placeholder="Search Buds"
               aria-label="Search Buds"
               className="w-full bg-transparent text-xs text-neutral-800 placeholder:text-neutral-400 focus:outline-none"
             />
@@ -825,7 +842,8 @@ export default function App() {
           onClick={() => setMenu(true)}
           aria-expanded={menu}
         >
-          <Menu size={18} /> OpenBud
+          <Menu size={18} /> <img alt="" width="22" src="/openbud.webp" />{" "}
+          OpenBud
         </button>
         {!connected && !loading && (
           <div
@@ -899,7 +917,17 @@ export default function App() {
                   )}
                   runtime={runtime}
                   inspectorOpen={inspectorOpen}
-                  onToggleInspector={() => setInspectorOpen((v) => !v)}
+                  onToggleInspector={() => {
+                    showHistory(false);
+                    setInspectorOpen((v) => !v);
+                  }}
+                  onOverview={() => {
+                    showHistory(false);
+                    setInspectorOpen(true);
+                    requestAnimationFrame(() =>
+                      document.getElementById("Bud-details")?.scrollTo(0, 0),
+                    );
+                  }}
                   onPickModel={async (model) => {
                     const {
                       id,
@@ -925,7 +953,10 @@ export default function App() {
                   }}
                   onSendMessage={handleSendMessage}
                   onResolveApproval={handleResolveApproval}
-                  onTriggerDream={() => handleTriggerDream(selectedAgent.id)}
+                  onHistory={() => {
+                    setInspectorOpen(true);
+                    showHistory(true);
+                  }}
                   activeRun={activeRun}
                   onOpenBackground={
                     runs.some(
@@ -949,6 +980,11 @@ export default function App() {
                       className="fixed inset-0 z-30 bg-black/20 lg:hidden"
                     />
                     <InspectorPane
+                      messages={messages.filter(
+                        (m) => m.agentId === selectedAgent.id,
+                      )}
+                      historyOpen={historyOpen}
+                      showHistory={showHistory}
                       key={selectedAgent.id}
                       onEdit={() => setEditing(selectedAgent)}
                       agent={selectedAgent}
@@ -983,6 +1019,7 @@ export default function App() {
                 onRuns={() => setTab("runs")}
                 onSchedule={() => {
                   setTab("chat");
+                  showHistory(false);
                   setInspectorOpen(true);
                   requestAnimationFrame(() =>
                     document

@@ -104,7 +104,8 @@ cargo run -p openbud-server
 2. Choose **Set up my Bud** or **Continue offline**. Pick an avatar and color, enter a name and role, and review the workspace and model. The default web workspace is the directory from which you started the server.
 3. Leave the first task blank for an empty chat. **Create Bud and start task** submits the text to OpenCode immediately. **Edit Bud** in the inspector changes an idle profile.
 4. Use Memory to inspect shared and private files. Open the inspector to add a goal or a routine. Check Runs for results or interruption details. Settings lists configured MCP services for the selected workspace. Selecting a custom workspace can start its server.
-5. Keep the server running for scheduled work. For an unattended host run the release binary as an unprivileged user with a fixed working directory, persistent data folder and provider configuration. Allow one process per data directory. Do not publish port 4098.
+5. In Chat, press **Ctrl K** or **⌘ K** to open **History**. Search messages for the current Bud and select a result to jump to it. **Export chat** downloads the full loaded conversation as plain text, even with a search active. Keep the file private. It can include personal details and any file contents you shared.
+6. Keep the server running for scheduled work. For an unattended host run the release binary as an unprivileged user with a fixed working directory, persistent data folder and provider configuration. Allow one process per data directory. Do not publish port 4098.
 
 Upgrading preserves all records, including pre-existing demo data. Check old schedules before starting an upgraded installation. To try onboarding without touching your data, point `OPENBUD_DATA_DIR` at a new folder. Back up the original directory with OpenBud stopped.
 

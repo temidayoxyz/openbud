@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Layers3, Search, X, Terminal } from "lucide-react";
+import { Check, ChevronDown, Layers3, Search, X } from "lucide-react";
 import { api } from "../api";
 
 type Props = {
@@ -108,10 +108,7 @@ export function ModelPicker({ value, models, onPick }: Props) {
           />
         </div>
         {models === undefined && (
-          <p>
-            Switching starts a fresh model session. Your chat history and saved
-            memory stay here.
-          </p>
+          <p>Switching starts a new session and keeps your chat and memory.</p>
         )}
         {error ? (
           <p role="alert">{error}</p>
@@ -130,15 +127,6 @@ export function ModelPicker({ value, models, onPick }: Props) {
               aria-pressed={value === id}
               title={id || "Server default"}
             >
-              <span className="model-glyph">
-                {id.startsWith("opencode/") ? (
-                  <Terminal size={17} />
-                ) : id ? (
-                  id[0].toUpperCase()
-                ) : (
-                  <Layers3 size={16} />
-                )}
-              </span>
               <span>
                 {id.split("/").slice(1).join("/") || id || "Server default"}
                 <small>

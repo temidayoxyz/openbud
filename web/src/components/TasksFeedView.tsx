@@ -60,9 +60,6 @@ export function TasksFeedView({
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
           <h1>Tasks</h1>
-          <p className="mt-1 text-sm text-neutral-500">
-            Approvals, reminders and upcoming routines across your Buds.
-          </p>
         </div>
         <div className="space-y-6">
           {pending.length > 0 && (
@@ -107,13 +104,8 @@ export function TasksFeedView({
             !tasks.length &&
             !scheduled.length && (
               <section className="resting">
-                <BudAvatar
-                  avatarEmoji="bud:Lumi"
-                  avatarColor="#a797ff"
-                  size={78}
-                />
                 <h2>No tasks yet</h2>
-                <p>Set up a routine to have your Bud check in on a schedule.</p>
+
                 <button onClick={onSchedule}>
                   Open routines <ArrowRight size={16} />
                 </button>

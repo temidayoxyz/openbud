@@ -34,17 +34,17 @@ const principles = [
   [
     FolderOpen,
     "Choose a workspace",
-    "Pick a folder for your Bud. OpenCode permissions control which tools need approval.",
+    "Choose where your Bud works and which tools need approval.",
   ],
   [
     NotebookPen,
     "Decide what to share",
-    "Chats and memory stay on this device. Your model provider receives messages and relevant context.",
+    "Chats are saved locally. Your provider receives messages and relevant context.",
   ],
   [
     CalendarClock,
     "Set your own schedule",
-    "Choose your routines. They keep working with the tab closed while OpenBud runs.",
+    "Routines continue with the tab closed while OpenBud runs.",
   ],
 ] as const;
 
@@ -122,24 +122,44 @@ export function Setup({
     <main className="launch" data-stage={stage}>
       <aside className="observatory">
         <div className="wordmark">
-          <BudAvatar
-            avatarEmoji={defaultAvatar}
-            avatarColor={defaultColor}
-            size={34}
-          />
+          <img src="/openbud.webp" width={32} alt="" />
           OpenBud
         </div>
         <div className="constellation" aria-hidden>
           <div className="orbit" />
           <div className="orbit outer" />
           <div className="satellite one">
-            <BudAvatar avatarEmoji="bud:Nova" avatarColor="#ffce58" size={82} />
+            <BudAvatar
+              avatarEmoji={
+                stage === "profile" && avatar.avatarEmoji === "bud:Nova"
+                  ? "bud:Sol"
+                  : "bud:Nova"
+              }
+              avatarColor="#ffce58"
+              size={82}
+            />
           </div>
           <div className="satellite two">
-            <BudAvatar avatarEmoji="bud:Miso" avatarColor="#58c6dd" size={85} />
+            <BudAvatar
+              avatarEmoji={
+                stage === "profile" && avatar.avatarEmoji === "bud:Pip"
+                  ? "bud:Lumi"
+                  : "bud:Pip"
+              }
+              avatarColor="#a797ff"
+              size={85}
+            />
           </div>
           <div className="hero-bud">
-            <BudAvatar {...avatar} size={256} />
+            {stage === "profile" ? (
+              <BudAvatar {...avatar} size={256} />
+            ) : (
+              <img
+                src="/openbud.webp"
+                alt=""
+                style={{ transform: "rotate(7deg)" }}
+              />
+            )}
           </div>
           <i className="shine s1" />
           <i className="shine s2" />
@@ -176,8 +196,7 @@ export function Setup({
                 Welcome to <span>OpenBud</span>
               </h1>
               <p className="mt-3 text-[15px] leading-6 text-neutral-500">
-                Create a personal AI assistant that remembers what matters and
-                keeps working between chats.
+                Create an assistant that remembers your preferences.
               </p>
               <ul className="my-8 space-y-6">
                 {principles.map(([Icon, title, body]) => (
@@ -202,8 +221,7 @@ export function Setup({
                 Connect OpenCode
               </h1>
               <p className="mt-2 text-sm leading-6 text-neutral-500">
-                OpenCode connects your Bud to a model and runs tools on this
-                computer. You choose which provider receives your requests.
+                Choose the model your Bud will use.
               </p>
               <div className="setup my-6 space-y-4 rounded-xl border border-black/10 p-5">
                 <p role="status" className="text-sm font-semibold">
@@ -232,13 +250,15 @@ export function Setup({
                         : "No models found. Run opencode auth login in your terminal and check again."}
                 </p>
                 <div className="flex flex-wrap gap-5 text-sm font-medium text-brand">
-                  <a
-                    href="https://opencode.ai/docs/"
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Installation guide ↗
-                  </a>
+                  {!runtime?.opencodeConnected && (
+                    <a
+                      href="https://opencode.ai/docs/"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Installation guide
+                    </a>
+                  )}
                   <button
                     type="button"
                     disabled={busy}

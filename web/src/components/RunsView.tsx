@@ -95,15 +95,11 @@ export function RunsView({
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
           <h1 className="text-xl font-semibold text-ink">Runs</h1>
-          <p className="mt-1 text-sm text-neutral-500">
-            Inspect a chat or routine, stop active work, or review an
-            interrupted request.
-          </p>
         </div>
 
         {runs.length === 0 ? (
           <div className="rounded-xl border border-dashed border-black/10 bg-surface/60 p-8 text-center text-sm text-neutral-500">
-            No runs yet. Send a message to a Bud or wait for a routine to fire.
+            No runs yet.
           </div>
         ) : (
           <div className="space-y-2">

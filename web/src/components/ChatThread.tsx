@@ -12,12 +12,11 @@ import {
   PanelRightClose,
   PanelRightOpen,
   ShieldAlert,
-  Sparkles,
+  History,
   Square,
   X,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { lazy, Suspense } from "react";
 import type { Agent, Message, Run, RuntimeStatus } from "../types";
 
 interface Props {
@@ -29,9 +28,10 @@ interface Props {
   runtime: RuntimeStatus | null;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  onOverview?: () => void;
   onSendMessage: (content: string) => Promise<void>;
   onResolveApproval: (approvalId: string, approved: boolean) => Promise<void>;
-  onTriggerDream: () => Promise<void>;
+  onHistory: () => void;
   activeRun: Run | null;
   onOpenBackground?: () => void;
   streamingText: string;
@@ -39,22 +39,18 @@ interface Props {
   onCancelRun: (runId: string) => Promise<void>;
 }
 
+// Keep startup and offline drafts independent of the Markdown renderer.
+function PlainText({ children }: { children: string }) {
+  return <div className="whitespace-pre-wrap break-words">{children}</div>;
+}
+const MessageBody = lazy(() =>
+  import("./MessageBody").catch(() => ({ default: PlainText })),
+);
 export function Markdown({ children }: { children: string }) {
   return (
-    <div className="md-body">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer">
-              {children}
-            </a>
-          ),
-        }}
-      >
-        {children}
-      </ReactMarkdown>
-    </div>
+    <Suspense fallback={<PlainText>{children}</PlainText>}>
+      <MessageBody>{children}</MessageBody>
+    </Suspense>
   );
 }
 
@@ -67,9 +63,10 @@ export function ChatThread({
   runtime,
   inspectorOpen,
   onToggleInspector,
+  onOverview,
   onSendMessage,
   onResolveApproval,
-  onTriggerDream,
+  onHistory,
   activeRun,
   onOpenBackground,
   streamingText,
@@ -177,37 +174,25 @@ export function ChatThread({
         </div>
 
         <div className="flex items-center gap-2">
-          <span
-            className={`hidden sm:inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${
-              runtime?.opencodeConnected
-                ? "bg-emerald-50 text-emerald-700"
-                : "bg-rose-50 text-rose-700"
-            }`}
-            title={
-              runtime?.lastError ??
-              `${runtime?.opencodeUrl ?? ""} ${runtime?.opencodeVersion ?? ""}`.trim()
-            }
-          >
+          {runtime && !runtime.opencodeConnected && (
             <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                runtime?.opencodeConnected ? "bg-emerald-500" : "bg-rose-500"
-              }`}
-            />
-            {runtime?.opencodeConnected
-              ? "OpenCode Live"
-              : "OpenCode Unreachable"}
-          </span>
-
-          <button
-            onClick={() => void onTriggerDream()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.08] bg-surface px-2.5 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
-            title="Consolidate recent conversations into this agent's long-term memory"
-            aria-label="Consolidate memory"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-brand" />
-            <span className="hidden sm:inline">Consolidate</span>
-          </button>
-
+              role="status"
+              className="text-xs text-rose-700"
+              title={runtime.lastError ?? undefined}
+            >
+              OpenCode offline
+            </span>
+          )}
+          {!empty && !inspectorOpen && (
+            <button
+              onClick={onHistory}
+              className="p-2 rounded-full text-neutral-600 hover:bg-surface"
+              aria-label="Search chat history"
+              title="Search chat history (Ctrl / ⌘ K)"
+            >
+              <History size={17} />
+            </button>
+          )}
           <button
             onClick={onToggleInspector}
             className="inline-flex items-center rounded-lg border border-black/[0.08] bg-surface p-1.5 text-neutral-500 transition hover:bg-neutral-50 hover:text-neutral-800"
@@ -228,7 +213,7 @@ export function ChatThread({
           onClick={onOpenBackground}
           className="text-xs text-brand py-2 bg-shell"
         >
-          View background work in Runs →
+          View background work
         </button>
       )}
 
@@ -242,6 +227,8 @@ export function ChatThread({
             return (
               <div
                 key={msg.id}
+                id={"message-" + msg.id}
+                tabIndex={-1}
                 className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
               >
                 {!isUser && msg.role === "assistant" && (
@@ -348,7 +335,7 @@ export function ChatThread({
               <i className="shine s1" />
               <i className="shine s3" />
             </div>
-            <p>{agent.name}</p>
+
             <h1>What’s on your mind?</h1>
           </section>
         )}
@@ -475,11 +462,8 @@ export function ChatThread({
                 className="flex w-full items-center gap-3 py-3 text-left text-sm font-medium hover:text-brand"
                 onClick={() => {
                   if (!prompt) {
-                    if (!inspectorOpen) onToggleInspector();
-                    else
-                      document
-                        .querySelector<HTMLElement>("#Bud-details")
-                        ?.focus();
+                    if (onOverview) onOverview();
+                    else if (!inspectorOpen) onToggleInspector();
                     return;
                   }
                   setInput((current) =>
