@@ -8,6 +8,84 @@ use anyhow::{anyhow, ensure, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+// OpenCode 2 question tools emit keyed forms. Only adapt fields we can
+// represent faithfully. Other forms must never become permission prompts.
+pub(crate) fn form_questions(form: &Value) -> Result<Value> {
+    ensure!(
+        form["metadata"]["kind"] == "question",
+        "Unsupported OpenCode form"
+    );
+    let fields = form["fields"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing form fields"))?;
+    let mut keys = std::collections::HashSet::new();
+    let mut questions = Vec::new();
+    for field in fields {
+        let key = field["key"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing field key"))?;
+        ensure!(
+            keys.insert(key)
+                && field.get("when").is_none()
+                && matches!(field["type"].as_str(), Some("string" | "multiselect")),
+            "Unsupported OpenCode question field"
+        );
+        let options = field
+            .get("options")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        questions.push(serde_json::json!({
+            "question":field.get("description").unwrap_or(&field["title"]),
+            "header":field["title"],
+            "multiple":field["type"] == "multiselect",
+            "custom":field["custom"].as_bool().unwrap_or(options == serde_json::json!([])),
+            "options":options
+        }));
+    }
+    Ok(Value::Array(questions))
+}
+
+pub(crate) fn form_answer(form: &Value, answers: &Value) -> Result<Value> {
+    let mut answer = serde_json::Map::new();
+    for (i, field) in form["fields"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing form fields"))?
+        .iter()
+        .enumerate()
+    {
+        let values = answers[i]
+            .as_array()
+            .ok_or_else(|| anyhow!("Missing form answer"))?;
+        let mapped: Vec<Value> = values
+            .iter()
+            .map(|v| {
+                field["options"]
+                    .as_array()
+                    .and_then(|options| options.iter().find(|o| o["label"] == *v))
+                    .and_then(|o| o.get("value"))
+                    .unwrap_or(v)
+                    .clone()
+            })
+            .collect();
+        let value = if field["type"] == "multiselect" {
+            Value::Array(mapped)
+        } else {
+            mapped
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("Missing single answer"))?
+        };
+        answer.insert(
+            field["key"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Missing field key"))?
+                .to_owned(),
+            value,
+        );
+    }
+    Ok(Value::Object(answer))
+}
+
 #[derive(Deserialize)]
 struct Choice {
     label: String,
@@ -100,6 +178,30 @@ impl OpenBudEngine {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn form_preserves_keys_types_and_option_values() {
+        let mut form = json!({"metadata":{"kind":"question"}, "fields":[
+            {"type":"string","key":"time","description":"When?", "custom":true},
+            {"type":"multiselect","key":"days","title":"Days?", "options":[
+                {"label":"Monday","value":"mon"}, {"label":"Friday","value":"fri"}
+            ]}
+        ]});
+        let q = form_questions(&form).unwrap();
+        assert_eq!(description(&q).unwrap(), "When?\nDays?");
+        let answers = json!([["Noon"], ["Monday", "Friday"]]);
+        validate(
+            &q,
+            &serde_json::from_value::<Vec<Vec<String>>>(answers.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            form_answer(&form, &answers).unwrap(),
+            json!({"time":"Noon","days":["mon","fri"]})
+        );
+        form["fields"][1]["type"] = json!("external");
+        assert!(form_questions(&form).is_err());
+    }
 
     #[test]
     fn enforce_order_cardinality_and_custom_choices() {

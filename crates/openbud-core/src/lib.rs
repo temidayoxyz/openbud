@@ -686,6 +686,7 @@ impl OpenBudEngine {
             };
             if et.starts_with("session.step.")
                 || et.starts_with("session.text.")
+                || et == "form.created"
                 || et.contains("question")
                 || et.contains("permission")
                 || et.contains("tool")
@@ -707,6 +708,7 @@ impl OpenBudEngine {
                     | "permission.asked"
                     | "session.permission.asked"
                     | "permission.requested"
+                    | "form.created"
                     | "question.v2.asked"
                     | "question.asked"
             ) {
@@ -737,18 +739,32 @@ impl OpenBudEngine {
             match et {
                 // Store the completed input once. Raw token fragments are noisy
                 // and may contain partial command lines or private text.
-                "session.tool.input.started"
-                | "session.tool.input.delta"
-                | "session.tool.input.ended" => {}
+                "session.tool.input.started" => {
+                    // OpenCode 2 reports the name only on the first input event.
+                    if let (Some(id), Some(name)) =
+                        (ev.data["id"].as_str(), ev.data["name"].as_str())
+                    {
+                        tool_names.insert(id.to_owned(), name.to_owned());
+                    }
+                }
+                "session.tool.input.delta" | "session.tool.input.ended" => {}
                 "session.tool.called"
                 | "session.tool.success"
                 | "session.tool.failed"
                 | "session.tool.progress" => {
-                    let id = ev.data["callID"].as_str().unwrap_or_default();
+                    let id = ev.data["callID"]
+                        .as_str()
+                        .or_else(|| ev.data["id"].as_str())
+                        .unwrap_or_default();
                     if let Some(name) = ev.data["tool"].as_str() {
                         tool_names.insert(id.to_owned(), name.to_owned());
                     }
                     let mut payload = trunc_payload(&ev.data);
+                    if let Some(exit) = ev.data.pointer("/metadata/exit").and_then(|v| v.as_i64()) {
+                        if payload.get("structured").is_none() {
+                            payload["structured"] = serde_json::json!({"exit":exit});
+                        }
+                    }
                     payload["tool"] = serde_json::json!(tool_names.get(id));
                     payload["callID"] = serde_json::json!(id);
                     record!(et, payload);
@@ -822,9 +838,10 @@ impl OpenBudEngine {
         let client = ctx.client;
         let workspace_key = ctx.workspace_key;
         let session_id = ctx.session_id;
+        let form = ev.event_type == "form.created";
         let request = ev
             .data
-            .get("request")
+            .get(if form { "form" } else { "request" })
             .cloned()
             .unwrap_or_else(|| ev.data.clone());
         let request_id = request
@@ -835,11 +852,15 @@ impl OpenBudEngine {
         if request_id.is_empty() {
             return Err(anyhow!("OpenCode input request has no ID"));
         }
-        let question = ev.event_type.starts_with("question.");
+        let question = form || ev.event_type.starts_with("question.");
         let kind = if question { "question" } else { "permission" };
         let (title, description, action_kind, payload) = if question {
-            let questions = &request["questions"];
-            let description = questions::description(questions)?;
+            let questions = if form {
+                questions::form_questions(&request)?
+            } else {
+                request["questions"].clone()
+            };
+            let description = questions::description(&questions)?;
             (
                 description.lines().next().unwrap_or("Question").to_owned(),
                 description,
@@ -961,9 +982,16 @@ impl OpenBudEngine {
                 } else {
                     None
                 };
-                client
-                    .reply_question(session_id, &request_id, answers)
-                    .await?;
+                if form {
+                    let answer = answers
+                        .map(|a| questions::form_answer(&request, a))
+                        .transpose()?;
+                    client.reply_form(session_id, &request_id, answer).await?;
+                } else {
+                    client
+                        .reply_question(session_id, &request_id, answers)
+                        .await?;
+                }
             } else {
                 let reply = if current.status == "approved" {
                     "once"

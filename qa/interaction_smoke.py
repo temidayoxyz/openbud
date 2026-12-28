@@ -201,6 +201,7 @@ with (
             assert "openbud-ok" in results[-1]
             assert any(
                 e["kind"] == "session.tool.success"
+                and e["payload"]["callID"]
                 and e["payload"]["tool"] == "bash"
                 and e["payload"]["structured"]["exit"] == 0
                 for e in events

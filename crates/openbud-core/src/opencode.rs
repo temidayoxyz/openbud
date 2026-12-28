@@ -4,6 +4,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,6 +22,7 @@ impl OpenCodeEvent {
         self.data
             .get("sessionID")
             .and_then(|v| v.as_str())
+            .or_else(|| self.data.pointer("/form/sessionID").and_then(Value::as_str))
             .or_else(|| {
                 self.data
                     .get("request")
@@ -43,6 +45,7 @@ impl std::error::Error for MissingSession {}
 pub struct OpenCodeClient {
     base_url: String,
     http: Client,
+    flat_prompt: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     allow_spawn: bool,
     starting: Arc<tokio::sync::Mutex<()>>,
@@ -72,6 +75,7 @@ impl OpenCodeClient {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http,
+            flat_prompt: Arc::default(),
             child: Arc::new(Mutex::new(None)),
             allow_spawn,
             starting: Arc::new(tokio::sync::Mutex::new(())),
@@ -249,19 +253,42 @@ impl OpenCodeClient {
     /// immediately; output and completion arrive on the event stream.
     pub async fn prompt_async(&self, session_id: &str, text: &str) -> Result<()> {
         let url = format!("{}/api/session/{}/prompt", self.base_url, session_id);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({ "prompt": { "text": text } }))
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(MissingSession.into());
+        // 1.19.6 requires prompt.text, whereas 2.6.7 requires top-level text.
+        // Learn per server, including when a runtime is replaced in place.
+        let mut flat = self.flat_prompt.load(Ordering::Relaxed);
+        for attempt in 0..2 {
+            let payload = if flat {
+                json!({ "text": text })
+            } else {
+                json!({ "prompt": { "text": text } })
+            };
+            let resp = self.http.post(&url).json(&payload).send().await?;
+            let status = resp.status();
+            if status.is_success() {
+                self.flat_prompt.store(flat, Ordering::Relaxed);
+                return Ok(());
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(MissingSession.into());
+            }
+            if status != reqwest::StatusCode::BAD_REQUEST {
+                bail!("OpenCode prompt returned {status}");
+            }
+            // Only schema rejection proves the request was never admitted.
+            // Do not persist raw diagnostics, which may echo private input.
+            let error = resp.json::<Value>().await.unwrap_or_default();
+            let missing = if flat { "prompt" } else { "text" };
+            if attempt == 0
+                && error["_tag"] == "InvalidRequestError"
+                && error["kind"] == "Payload"
+                && error["message"] == format!("Missing key\n  at [\"{missing}\"]")
+            {
+                flat = !flat;
+                continue;
+            }
+            break;
         }
-        if !resp.status().is_success() {
-            return Err(anyhow!("OpenCode prompt returned {}", resp.status()));
-        }
-        Ok(())
+        bail!("OpenCode rejected the prompt (400 Bad Request). Check the runtime in Settings and the model in Chat.")
     }
 
     /// `POST /api/session/{id}/interrupt` — best-effort turn cancellation.
@@ -358,7 +385,11 @@ impl OpenCodeClient {
                 "{}/api/session/{}/permission/{}/reply",
                 self.base_url, session_id, request_id
             ))
-            .json(&json!({ "reply": decision }))
+            .json(&if self.flat_prompt.load(Ordering::Relaxed) {
+                json!({ "decision": decision })
+            } else {
+                json!({ "reply": decision })
+            })
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -367,6 +398,22 @@ impl OpenCodeClient {
                 resp.status()
             ));
         }
+        Ok(())
+    }
+
+    pub async fn reply_form(&self, session: &str, form: &str, answer: Option<Value>) -> Result<()> {
+        let mut url = reqwest::Url::parse(&self.base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("Invalid server URL"))?
+            .extend(["api", "session", session, "form", form]);
+        let req = match answer {
+            Some(answer) => {
+                url.path_segments_mut().unwrap().push("reply");
+                self.http.post(url).json(&json!({"answer":answer}))
+            }
+            None => self.http.delete(url),
+        };
+        req.send().await?.error_for_status()?;
         Ok(())
     }
 

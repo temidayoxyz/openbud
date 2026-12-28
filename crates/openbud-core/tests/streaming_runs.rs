@@ -757,3 +757,73 @@ async fn test_engine(path: &std::path::Path, port: u16) -> OpenBudEngine {
         .unwrap();
     engine
 }
+
+#[tokio::test]
+async fn prompt_negotiates_once_per_server_and_handles_runtime_replacement() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = openbud_core::opencode::OpenCodeClient::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        false,
+    );
+    let server = tokio::spawn(async move {
+        for (text, flat, missing) in [
+            ("hello", false, Some("text")),
+            ("hello", true, None),
+            ("follow-up", true, None),
+            ("downgrade", true, Some("prompt")),
+            ("downgrade", false, None),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (_, path, body) = read_request(&mut socket).await.unwrap();
+            assert_eq!(path, "/api/session/ola/prompt");
+            let expected = if flat {
+                json!({"text":text})
+            } else {
+                json!({"prompt":{"text":text}})
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                expected
+            );
+            if let Some(key) = missing {
+                let rejection = json!({"_tag":"InvalidRequestError","kind":"Payload",
+                    "message":format!("Missing key\n  at [\"{key}\"]")});
+                respond(&mut socket, 400, &rejection.to_string()).await;
+            } else {
+                respond(&mut socket, 200, "{}").await;
+            }
+        }
+    });
+    for text in ["hello", "follow-up", "downgrade"] {
+        client.prompt_async("ola", text).await.unwrap();
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn unrelated_bad_request_is_private_and_never_replayed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = openbud_core::opencode::OpenCodeClient::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        false,
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await.unwrap();
+        respond(
+            &mut socket,
+            400,
+            r#"{"_tag":"InvalidRequestError","kind":"Payload","message":"private prompt"}"#,
+        )
+        .await;
+        // Drop the listener. A replay would fail with a transport error instead of the 400.
+    });
+    let error = client
+        .prompt_async("ola", "private prompt")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("400 Bad Request"), "{error}");
+    assert!(!error.contains("private prompt"));
+    server.await.unwrap();
+}

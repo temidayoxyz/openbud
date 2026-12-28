@@ -45,6 +45,12 @@ to override discovery. Restart a running server after switching versions.
 Each OpenBud build offers its reviewed pin. Updates require a new pin and an
 explicit install. There is no unattended download of an arbitrary latest build.
 
+### Prompt rejected with HTTP 400
+
+OpenBud 2.0.0 can connect to OpenCode 2.6.7 and list models but fail to send a message. Check the runtime in Settings. The original installer expects OpenCode 1.19.6. To use that version, choose **Install OpenCode 1.19.6**, quit OpenBud completely and relaunch. An explicit `OPENCODE_BIN` or an already running server on `OPENCODE_PORT` takes precedence. Leave other servers running by assigning OpenBud a free OpenCode port.
+
+The updated source supports both request formats. It switches once on a specific missing-field validation error and remembers the accepted format per server. It never switches models automatically. Retry a failed chat message manually. Keep the existing Bud and its history.
+
 ## Configuration
 
 These defaults apply to the standalone server. Set overrides before starting OpenBud.
