@@ -5,7 +5,6 @@ import {
   Menu,
   Moon,
   Sun,
-  Sprout,
   Brain,
   CheckSquare,
   ClipboardList,
@@ -92,16 +91,12 @@ export default function App() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [search, setSearch] = useState("");
-  const [inspectorOpen, setInspectorOpen] = useState(
-    () => window.innerWidth >= 1200,
-  );
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [menu, setMenu] = useState(false);
   const [connected, setConnected] = useState(false);
   const [dark, setDark] = useState(() => {
     const theme = localStorage.getItem("openbud.theme");
-    return theme
-      ? theme === "dark"
-      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    return theme ? theme === "dark" : true;
   });
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -586,6 +581,11 @@ export default function App() {
   if (!agents.length || creatingAgent || editing) {
     return (
       <Setup
+        dark={dark}
+        toggleTheme={() => {
+          localStorage.setItem("openbud.theme", dark ? "light" : "dark");
+          setDark(!dark);
+        }}
         first={!agents.length}
         runtime={runtime}
         existing={editing}
@@ -622,7 +622,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-dvh w-screen overflow-hidden bg-shell text-ink">
+    <div className="studio flex h-dvh w-screen overflow-hidden bg-shell text-ink">
       {/* Left Sidebar */}
       {menu && (
         <button
@@ -640,12 +640,10 @@ export default function App() {
       >
         <div className="flex items-center justify-between px-4 pt-4 pb-2">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand text-xs font-bold text-white">
-              <Sprout size={18} />
-            </div>
-            <span className="text-[15px] font-semibold tracking-tight">
+            <div className="wordmark">
+              <img width="30" alt="" src="/buds/Pip.webp" />
               OpenBud
-            </span>
+            </div>
           </div>
 
           <button
@@ -735,12 +733,12 @@ export default function App() {
           </span>
           <button
             onClick={() => setCreatingAgent(!creatingAgent)}
-            className="rounded-md p-1 text-neutral-500 hover:bg-black/5 hover:text-neutral-900"
+            className="new-bud"
             title="New Bud"
             aria-label="Create a new Bud"
             aria-expanded={creatingAgent}
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" /> New Bud
           </button>
         </div>
 
@@ -821,7 +819,7 @@ export default function App() {
       </aside>
 
       {/* Main column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="desk flex min-w-0 flex-1 flex-col">
         <button
           className="flex items-center gap-2 px-4 py-3 text-sm font-semibold md:hidden"
           onClick={() => setMenu(true)}
@@ -902,6 +900,29 @@ export default function App() {
                   runtime={runtime}
                   inspectorOpen={inspectorOpen}
                   onToggleInspector={() => setInspectorOpen((v) => !v)}
+                  onPickModel={async (model) => {
+                    const {
+                      id,
+                      name,
+                      role,
+                      avatarEmoji,
+                      avatarColor,
+                      systemPrompt,
+                      workspacePath,
+                    } = selectedAgent;
+                    const updated = await api.editAgent(id, {
+                      name,
+                      role,
+                      avatarEmoji,
+                      avatarColor,
+                      systemPrompt,
+                      workspacePath,
+                      model: model || undefined,
+                    });
+                    setAgents((prev) =>
+                      prev.map((a) => (a.id === id ? updated : a)),
+                    );
+                  }}
                   onSendMessage={handleSendMessage}
                   onResolveApproval={handleResolveApproval}
                   onTriggerDream={() => handleTriggerDream(selectedAgent.id)}
@@ -955,6 +976,20 @@ export default function App() {
 
             {tab === "tasks" && (
               <TasksFeedView
+                runs={runs}
+                routines={routines}
+                approvals={approvals}
+                paused={!!runtime?.killSwitchPaused}
+                onRuns={() => setTab("runs")}
+                onSchedule={() => {
+                  setTab("chat");
+                  setInspectorOpen(true);
+                  requestAnimationFrame(() =>
+                    document
+                      .querySelector('[aria-label="Routines"]')
+                      ?.scrollIntoView({ block: "center" }),
+                  );
+                }}
                 tasks={tasks}
                 agents={agents}
                 onOpenAgent={(agentId) => {

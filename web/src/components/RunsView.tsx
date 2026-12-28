@@ -91,14 +91,13 @@ export function RunsView({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
+    <div className="workspace-page flex-1 overflow-y-auto px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
           <h1 className="text-xl font-semibold text-ink">Runs</h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Every chat turn and routine execution, with its full event trail.
-            Runs survive restarts; interrupted ones are marked as such — never
-            silently retried blind.
+            Inspect a chat or routine, stop active work, or review an
+            interrupted request.
           </p>
         </div>
 

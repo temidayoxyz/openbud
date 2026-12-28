@@ -1,7 +1,9 @@
+import { ModelPicker } from "./ModelPicker";
 import { BudAvatar } from "./BudAvatar";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  Paperclip,
   CalendarClock,
   ListChecks,
   NotebookPen,
@@ -19,6 +21,7 @@ import remarkGfm from "remark-gfm";
 import type { Agent, Message, Run, RuntimeStatus } from "../types";
 
 interface Props {
+  onPickModel?: (model: string) => Promise<void>;
   agent: Agent;
   failedFirstTask?: string;
   onDraftReceived?: () => void;
@@ -57,6 +60,7 @@ export function Markdown({ children }: { children: string }) {
 
 export function ChatThread({
   agent,
+  onPickModel,
   failedFirstTask,
   onDraftReceived,
   messages,
@@ -120,6 +124,8 @@ export function ChatThread({
     }
   };
 
+  const empty = messages.length === 0 && !activeRun;
+  const fileInput = useRef<HTMLInputElement>(null);
   const runStatusLabel = !activeRun
     ? null
     : activeRun.status === "waiting_approval"
@@ -129,7 +135,10 @@ export function ChatThread({
         : "Working";
 
   return (
-    <div className="flex flex-1 flex-col bg-surface min-w-0">
+    <div
+      className="conversation flex flex-1 flex-col min-w-0"
+      data-empty={empty}
+    >
       {/* Header */}
       <header className="flex items-center justify-between border-b border-black/[0.06] px-4 sm:px-6 py-3.5">
         <div className="flex items-center gap-3 min-w-0">
@@ -224,58 +233,8 @@ export function ChatThread({
       )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+      <div className="transcript flex-1 overflow-y-auto px-4 sm:px-6 py-6">
         <div className="mx-auto flex max-w-2xl flex-col gap-4">
-          {messages.length === 0 && !activeRun && (
-            <section className="mx-auto w-full max-w-md pt-[clamp(1rem,12vh,9rem)]">
-              <p className="text-sm font-medium text-brand">{agent.name}</p>
-              <h1 className="mt-2 text-2xl font-semibold tracking-tight">
-                Where shall we start?
-              </h1>
-              <p className="mt-2 text-sm leading-6 text-neutral-500">
-                Share a priority or set up a routine. Scheduled work continues
-                while the OpenBud server runs, even with this tab closed.
-              </p>
-              <div className="mt-6 divide-y divide-black/10 border-y border-black/10">
-                {(
-                  [
-                    [
-                      ListChecks,
-                      "Plan my day",
-                      "Help me prioritize these tasks for today: ",
-                    ],
-                    [
-                      NotebookPen,
-                      "Review my preferences",
-                      "Summarize my saved preferences. Flag any gaps without guessing.",
-                    ],
-                    [CalendarClock, "Open goals and routines", ""],
-                  ] as const
-                ).map(([Icon, label, prompt]) => (
-                  <button
-                    key={label}
-                    className="flex w-full items-center gap-3 py-3 text-left text-sm font-medium hover:text-brand"
-                    onClick={() => {
-                      if (!prompt) {
-                        if (!inspectorOpen) onToggleInspector();
-                        else
-                          document
-                            .querySelector<HTMLElement>("#Bud-details")
-                            ?.focus();
-                        return;
-                      }
-                      setInput((current) => current || prompt);
-                      editor.current?.focus();
-                    }}
-                  >
-                    <Icon size={17} className="text-brand" />
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
-
           {messages.map((msg) => {
             const isUser = msg.role === "user";
             const isError = msg.cardType === "error";
@@ -285,6 +244,12 @@ export function ChatThread({
                 key={msg.id}
                 className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
               >
+                {!isUser && msg.role === "assistant" && (
+                  <div className="byline">
+                    <BudAvatar {...agent} size={28} />
+                    {agent.name}
+                  </div>
+                )}
                 <div
                   className={`max-w-[85%] rounded-xl px-4 py-2.5 text-[14px] leading-relaxed ${
                     isUser
@@ -375,13 +340,28 @@ export function ChatThread({
       </div>
 
       {/* Composer */}
-      <div className="bg-surface px-4 sm:px-6 pb-6 pt-2">
+      <div className="composer-area px-4 sm:px-6 pb-6 pt-2">
+        {empty && (
+          <section className="greeting">
+            <div className="mini-sky">
+              <BudAvatar {...agent} size={116} />
+              <i className="shine s1" />
+              <i className="shine s3" />
+            </div>
+            <p>{agent.name}</p>
+            <h1>What’s on your mind?</h1>
+          </section>
+        )}
         {sendError && (
           <p
             role="alert"
             className="mx-auto mb-2 max-w-2xl text-xs text-rose-700"
           >
-            Couldn’t send: {sendError} — your draft is preserved below.
+            {sendError.startsWith("Choose a UTF")
+              ? sendError
+              : "Couldn’t send: " +
+                sendError +
+                " — your draft is preserved below."}
           </p>
         )}
         <div className="mx-auto flex max-w-2xl items-end gap-2 rounded-xl composer border border-black/15 bg-surface p-3 transition focus-within:border-black/25 focus-within:bg-surface">
@@ -400,31 +380,120 @@ export function ChatThread({
                 void handleSend();
               }
             }}
-            placeholder={`Message ${agent.name}...`}
+            placeholder={`Message ${agent.name}…`}
             aria-label={`Message ${agent.name}`}
             className="min-w-0 max-h-36 flex-1 resize-none bg-transparent px-2.5 py-1.5 text-[14px] text-ink placeholder:text-neutral-400 focus:outline-none"
           />
-          {activeRun && (
+          <div className="tools-row">
+            <input
+              type="file"
+              accept="text/*,.json,.csv,.md,.log"
+              hidden
+              ref={fileInput}
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                try {
+                  if (file.size > 65536)
+                    throw new Error("Choose a text file under 64 KiB.");
+                  const text = new TextDecoder("utf-8", { fatal: true }).decode(
+                    await file.arrayBuffer(),
+                  );
+                  if (text.includes("\0"))
+                    throw new Error("Choose a plain text file.");
+                  setInput(
+                    (current) =>
+                      current +
+                      (current ? "\n\n" : "") +
+                      "[" +
+                      file.name +
+                      "]\n" +
+                      text +
+                      "\n",
+                  );
+                  editor.current?.focus();
+                  setSendError(null);
+                } catch {
+                  setSendError("Choose a UTF-8 text file up to 64 KiB.");
+                }
+              }}
+            />
             <button
-              onClick={() => void onCancelRun(activeRun.id)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-2.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100"
-              title="Stop the running turn"
-              aria-label="Stop the running turn"
+              className="clip"
+              aria-label="Insert a text file into the draft"
+              title="Insert a text file into the draft"
+              onClick={() => fileInput.current?.click()}
             >
-              <Square className="h-3.5 w-3.5" />
-              Stop
+              <Paperclip size={17} />
             </button>
-          )}
-          <button
-            onClick={() => void handleSend()}
-            disabled={!input.trim() || sending}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand text-white transition hover:opacity-90 disabled:opacity-30"
-            title="Send message"
-            aria-label="Send message"
-          >
-            <ArrowUp className="h-4 w-4" />
-          </button>
+            {onPickModel && (
+              <ModelPicker value={agent.model ?? ""} onPick={onPickModel} />
+            )}
+            <div className="flex-1" />
+            {activeRun && (
+              <button
+                onClick={() => void onCancelRun(activeRun.id)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-2.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100"
+                title="Stop the running turn"
+                aria-label="Stop the running turn"
+              >
+                <Square className="h-3.5 w-3.5" />
+                Stop
+              </button>
+            )}
+            <button
+              onClick={() => void handleSend()}
+              disabled={!input.trim() || sending}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand text-white transition hover:opacity-90 disabled:opacity-30"
+              title="Send message"
+              aria-label="Send message"
+            >
+              <ArrowUp size={19} />
+            </button>
+          </div>
         </div>
+        {empty && (
+          <div className="quick-actions">
+            {(
+              [
+                [
+                  ListChecks,
+                  "Plan my day",
+                  "Help me prioritize these tasks for today: ",
+                ],
+                [
+                  NotebookPen,
+                  "Recall preferences",
+                  "Summarize my saved preferences. Flag any gaps without guessing.",
+                ],
+                [CalendarClock, "Goals & routines", ""],
+              ] as const
+            ).map(([Icon, label, prompt]) => (
+              <button
+                key={label}
+                className="flex w-full items-center gap-3 py-3 text-left text-sm font-medium hover:text-brand"
+                onClick={() => {
+                  if (!prompt) {
+                    if (!inspectorOpen) onToggleInspector();
+                    else
+                      document
+                        .querySelector<HTMLElement>("#Bud-details")
+                        ?.focus();
+                    return;
+                  }
+                  setInput((current) =>
+                    current ? current + "\n" + prompt : prompt,
+                  );
+                  editor.current?.focus();
+                }}
+              >
+                <Icon size={17} className="text-brand" />
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         {activeRun && (
           <p className="mx-auto mt-1.5 max-w-2xl text-[11px] text-neutral-400">
             This Bud is working on your last message. You can keep typing. New

@@ -6,7 +6,7 @@
   #root {
     height: 100%;
     font-family:
-      "Inter",
+      "Geist",
       -apple-system,
       BlinkMacSystemFont,
       "Segoe UI",
@@ -132,12 +132,12 @@
 }
 
 @theme {
-  --color-shell: #f6f7f9;
-  --color-surface: #ffffff;
-  --color-ink: #20242b;
+  --color-shell: #f0eff6;
+  --color-surface: #fff;
+  --color-ink: #1e1c29;
   --color-action: #272e41;
-  --color-brand: #5246be;
-  --color-selection: #eae9fc;
+  --color-brand: #5742be;
+  --color-selection: #e8e3ff;
   --color-neutral-400: #6b7280;
   --color-neutral-500: #596274;
   --radius-xl: 12px;
@@ -148,19 +148,19 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --color-shell: #15171c;
-  --color-surface: #1e2128;
-  --color-ink: #f0f1f6;
-  --color-action: #464077;
-  --color-brand: #bbb4ff;
-  --color-selection: #343151;
+  --color-shell: #101014;
+  --color-surface: #1a191f;
+  --color-ink: #f7f6fa;
+  --color-action: #393244;
+  --color-brand: #c4b7ff;
+  --color-selection: #ffffff13;
   --color-black: #eff0ff;
   --color-neutral-50: #292d35;
   --color-neutral-100: #333744;
   --color-neutral-300: #919aaf;
-  --color-neutral-400: #a2abbe;
-  --color-neutral-500: #b0b8cb;
-  --color-neutral-600: #c4cbda;
+  --color-neutral-400: #aaa7b6;
+  --color-neutral-500: #bbb8c7;
+  --color-neutral-600: #d2cfdc;
   --color-neutral-700: #d2d8e5;
   --color-neutral-800: #e2e5ed;
   --color-neutral-900: #f2f4f8;

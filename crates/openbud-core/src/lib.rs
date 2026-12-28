@@ -35,6 +35,7 @@ struct TurnContext<'a> {
 #[derive(Clone)]
 pub struct OpenBudEngine {
     _owner: Arc<std::fs::File>,
+    shutting_down: Arc<AtomicBool>,
     pub db: Database,
     pub memory: MemoryStore,
     pub opencode: OpenCodeClient,
@@ -98,6 +99,7 @@ impl OpenBudEngine {
 
         let engine = Self {
             _owner: Arc::new(owner),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             db,
             memory,
             opencode: opencode.clone(),
@@ -123,6 +125,7 @@ impl OpenBudEngine {
     /// Kill the supervised OpenCode process. Callers (server main, Tauri quit
     /// handler) must invoke this on every exit path.
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.opencode.shutdown();
         if let Ok(pool) = self.pool.try_lock() {
             for (client, _) in pool.values() {
@@ -418,6 +421,9 @@ impl OpenBudEngine {
         );
         let lock = self.agent_lock(&lane).await;
         let _guard = lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(agent) = self.db.get_agent(&run.agent_id).ok().flatten() else {
             let e = anyhow!("Agent not found: {}", run.agent_id);
             if let Some(updated) = self
@@ -463,6 +469,9 @@ impl OpenBudEngine {
         self.record_run_event(&run_id, "status", serde_json::json!({ "phase": "running" }));
 
         match self.execute_turn(&run, &agent, &prompt, &cancel).await {
+            // Shutdown closes the event stream. Let boot reconciliation decide
+            // the outcome instead of treating a lost connection as a safe retry.
+            Err(_) if self.shutting_down.load(Ordering::SeqCst) => return,
             Ok((text, session_id)) => {
                 self.finish_run_succeeded(&run, &agent, &job, &text, session_id.as_deref())
             }

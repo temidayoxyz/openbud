@@ -40,3 +40,17 @@ Removed an unused manifest dependency, corrected stale lockfile package versions
 - [OpenAI scheduled tasks](https://help.openai.com/en/articles/10291617-scheduled-tasks-in-chatgpt) informed the distinction between a persistent service and a conversation. A specific public Dots implementation was not verified. No claims about private Dots, Muse or GrokBot internals are made.
 
 Remaining risks include incomplete atomicity across run, message and external tool writes, possible side effects during interruption, unbounded SQLite history, trusted local processes, and incomplete validation of platform installers, external providers and tool permissions.
+
+## Follow-up audit
+
+| Severity | Finding and cause | Change and verification |
+|---|---|---|
+| High | A shared lock held up chat behind routines even though their provider sessions differed. | Serialize chat and background work separately. A real OpenCode session answered while the routine fixture was deliberately blocked. |
+| High | A preview could not reconstruct a queued request. Terminating the provider on exit could also surface as a normal failure before reconciliation. | Store request, workspace and dispatch boundary transactionally. Signal shutdown before stopping children. Restart testing stopped a dispatched chat with another queued and verified review versus one recovered turn. |
+| High | Installing an arbitrary binary or exposing an unrestricted file reader would add unnecessary authority. | Require a pinned archive digest, fixed extraction target, explicit download and per-Bud read permission. Bound and filter capability-relative file reads. Disable browsing on workspace change. |
+| Medium | Personal preferences, commitments and goal reminders relied on manual notes and scheduled prompts. | Added opt-in local rules, durable conflict review, pending reminders, quiet windows and task delivery. Tested restart, delayed delivery and duplicate suppression. |
+| Medium | Desktop activity relied on the user reopening the app. The default MCP view missed tools in other workspaces. | Subscribe from Tauri and route clicks to the app. Query each selected workspace. Tested notification dispatch and click with a Linux D-Bus fixture and local MCP reconnect in Chromium. |
+| Medium | The main experience retained three competing columns. Model selection was hidden in a form. Empty task buckets implied activity with no data. | Collapsed details by default, centered the new composer, introduced a searchable model menu, and derived live task groups from actual records. Tested the rendered onboarding and chat at 375 and 1380 px. |
+| Low | The new light sidebar label initially failed contrast. | Darkened the label and reran axe-core. |
+
+The workspace watch coalesces changes and is unsuitable for guaranteed event delivery. File previews do not restrict OpenCode tool access. Learned preferences and checkpoint text are local plaintext. Real provider authorization, signing and OS permission prompts require separate release validation.

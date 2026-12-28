@@ -1,4 +1,4 @@
-import { RuntimeInstall } from "./BudControls";
+import { BudControls, RuntimeInstall } from "./BudControls";
 import { api } from "../api";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -63,26 +63,23 @@ export function MemoryView({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
+    <div className="workspace-page flex-1 overflow-y-auto px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-4xl">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-ink">
-              Persistent Memory
-            </h1>
+            <h1 className="text-xl font-semibold text-ink">Memory</h1>
             <p className="mt-1 text-sm text-neutral-500">
-              {agentName}&rsquo;s scoped memory plus shared user knowledge.
-              Prompts receive a ranked, bounded selection — edits here take
-              effect on the next turn.
+              Review what {agentName} remembers. Edits apply to future requests.
             </p>
           </div>
+          <BudControls key={agentId} id={agentId} name={agentName} />
           {scope === "agent" && (
             <button
               onClick={() => void onTriggerDream(agentId)}
               className="inline-flex items-center gap-2 rounded-xl bg-action px-4 py-2 text-xs font-medium text-white hover:bg-neutral-800"
             >
               <Sparkles className="h-3.5 w-3.5 text-[#A78BFA]" />
-              Run Dreaming Pass
+              Consolidate memory
             </button>
           )}
         </div>
@@ -137,8 +134,8 @@ export function MemoryView({
               </button>
             ))}
             <p className="px-1 pt-1 text-[11px] leading-relaxed text-neutral-400">
-              Agent-scoped files are only ever injected into {agentName}&rsquo;s
-              prompts. Shared files go to every Bud.
+              Private files are only included in {agentName}&rsquo;s prompts.
+              Shared files go to every Bud.
             </p>
           </div>
 
@@ -180,13 +177,12 @@ export function MemoryView({
 
 export function AuditView({ logs }: { logs: AuditLog[] }) {
   return (
-    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
+    <div className="workspace-page flex-1 overflow-y-auto px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-ink">Audit Trail</h1>
+          <h1 className="text-xl font-semibold text-ink">Activity log</h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Safety-relevant events: turns, failures, approvals, kill-switch
-            changes, memory consolidation, and recovery.
+            Review approvals, memory updates, failures and recovery events.
           </p>
         </div>
         {logs.length === 0 ? (
@@ -194,7 +190,7 @@ export function AuditView({ logs }: { logs: AuditLog[] }) {
             No audit events yet.
           </div>
         ) : (
-          <div className="space-y-2">
+          <div className="history space-y-2">
             {logs.map((log) => {
               const failed = /failed|expired|interrupted/.test(log.eventType);
               return (
@@ -259,17 +255,12 @@ export function SettingsView({
     ["Data directory", runtime?.dataDir ?? "—"],
   ];
   return (
-    <div className="flex-1 overflow-y-auto bg-shell px-4 py-5 sm:px-8 sm:py-8">
+    <div className="workspace-page flex-1 overflow-y-auto px-4 py-5 sm:px-8 sm:py-8">
       <div className="mx-auto max-w-3xl">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-ink">
-            Settings & Diagnostics
-          </h1>
+          <h1 className="text-xl font-semibold text-ink">Settings</h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Local runtime state. The API token for this launch lives at{" "}
-            <span className="font-mono text-xs">api-token.txt</span> inside the
-            data directory; the embedded UI fetches it same-origin
-            automatically.
+            Manage the OpenCode runtime, background work and connected tools.
           </p>
         </div>
 

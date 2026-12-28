@@ -21,15 +21,15 @@ openbud (Cargo workspace)
 
 - **Runs** (`runs` + `run_events` tables) are the unit of work. Chat turns and routine
   executions share one lifecycle: queued → running → (waiting approval) → succeeded /
-  failed / interrupted / cancelled. Boot reconciliation marks anything left mid-flight
-  as `interrupted` — the UI never pretends otherwise.
+  failed / interrupted / cancelled. At startup, only requests known to be unsent are requeued.
+  Review uncertain work under Runs before giving new instructions.
 - **OpenCode integration** uses the v2 streaming API (`/api/session`, async
   `/prompt`, `/api/event`, `/interrupt`, permission replies). There is no blocking
   60-second prompt path and **no silent fallback**: if OpenCode is unreachable, the run
   fails with a recorded, visible error.
 - **Server pool**: one `opencode serve` per workspace directory, spawned and supervised
   by OpenBud (health reprobe every 15s, automatic respawn after crashes, per-server
-  passwords via `OPENCODE_SERVER_PASSWORD`). The `opencode` binary is resolved across
+  passwords via `OPENCODE_SERVER_PASSWORD`). After the managed copy, OpenBud searches
   PATH (`.exe`/`.cmd`/`.bat`), `%APPDATA%\npm`, and `~/.opencode/bin`; override with
   `OPENCODE_BIN`.
 - **Approvals**: OpenCode `permission.asked` events pause the run, surface an approval
@@ -68,10 +68,19 @@ Check published versions and available desktop installers on the
 - **macOS**: `OpenBud_*.dmg` (unsigned — right-click → Open on first launch)
 - **Linux**: `OpenBud_*.AppImage` or `.deb`
 
-For model execution install the [OpenCode CLI](https://opencode.ai/docs/) and configure a provider
-(`opencode --version` should work). OpenBud spawns and supervises its own
-`opencode serve` per workspace — you never run it manually. Prefer building from
-source? See Quick start below.
+Choose **Install OpenCode 1.19.6** in setup or Settings, or use your own
+[OpenCode CLI](https://opencode.ai/docs/). Installation is optional. The installer
+downloads the platform package from npm over HTTPS and checks a bundled SHA-512
+digest before extracting the executable. Supported targets are glibc Linux,
+Windows and macOS on x64 or ARM64. The Linux build here was tested on x64.
+
+The managed CLI lives under `~/.openbud-runtime/1.19.6/<package>/opencode`
+(on Windows use `%LOCALAPPDATA%\.openbud-runtime` and `opencode.exe`).
+Run that binary with `auth login` if your provider requires authentication.
+The installer does not modify PATH or replace another CLI. Set `OPENCODE_BIN`
+to override discovery. Restart a running server after switching versions.
+Each OpenBud build offers its reviewed pin. Updates require a new pin and an
+explicit install. There is no unattended download of an arbitrary latest build.
 
 ## Quick start
 
@@ -94,7 +103,7 @@ cargo run -p openbud-server
 1. Open the local app and choose **Continue**. Check the OpenCode connection. Choose a model you have permission to use, or use the configured default. Model discovery does not verify your provider credentials.
 2. Choose **Set up my Bud** or **Continue offline**. Pick an avatar and color, enter a name and role, and review the workspace and model. The default web workspace is the directory from which you started the server.
 3. Leave the first task blank for an empty chat. **Create Bud and start task** submits the text to OpenCode immediately. **Edit Bud** in the inspector changes an idle profile.
-4. Use Memory to inspect shared and private files. Open the inspector to add a goal or a routine. Check Runs for results or interruption details. Settings lists configured MCP services for the default workspace and lets you connect or disconnect them.
+4. Use Memory to inspect shared and private files. Open the inspector to add a goal or a routine. Check Runs for results or interruption details. Settings lists configured MCP services for the selected workspace. Selecting a custom workspace can start its server.
 5. Keep the server running for scheduled work. For an unattended host run the release binary as an unprivileged user with a fixed working directory, persistent data folder and provider configuration. Allow one process per data directory. Do not publish port 4098.
 
 Upgrading preserves all records, including pre-existing demo data. Check old schedules before starting an upgraded installation. To try onboarding without touching your data, point `OPENBUD_DATA_DIR` at a new folder. Back up the original directory with OpenBud stopped.
@@ -148,19 +157,33 @@ cargo test --workspace --locked
 cargo build --release --locked
 # Linux, Python 3.11+, real OpenCode CLI and a loopback test model
 OPENCODE_BIN="$(command -v opencode)" python3 qa/runtime_smoke.py
+OPENCODE_BIN="$(command -v opencode)" python3 qa/recovery_smoke.py
 # Requires native desktop development libraries
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
 The acceptance script creates temporary configuration and data, restarts the actual server and waits for a 60-second routine. Use an isolated test machine. It is a contract test, not a benchmark of model intelligence.
 
-## Honest limitations
+## Personal settings and recovery
+
+Open the Bud inspector and choose **Memory, alerts & files**. New Buds start with all four optional permissions off.
+
+- **Learn preferences** recognizes short, explicit English statements such as “I prefer short replies” and “My favorite color is blue.” Conflicting values wait for review. Forget removes the preference record. Previous chat, model sessions and Markdown memory are separate.
+- **Follow up in Tasks** schedules a check-in after a day for active goals and statements such as “I plan to review the budget.” Use “Remind me in 30 minutes to stretch” for relative reminders in minutes, hours or days. Check the pending list to confirm recognition or dismiss a reminder. These rules run locally. A follow-up creates a task and never authorizes a tool call.
+- **Desktop notifications** use generic text for approvals, failed runs, completed routines and follow-ups. Click to open OpenBud where supported. Set the quiet window in UTC or choose the device zone. Equal hours disable it. Alerts are muted during quiet hours. Follow-ups wait until the next eligible scan. Scheduled routines keep their own times.
+- **Workspace browser** lists names or previews UTF-8 text up to 128 KiB. Select a file and an enabled routine to run it on content changes in addition to its normal schedule. One watch per Bud, polled every 15 seconds, limited to one trigger per minute. Keep the watched file outside routine outputs. Removing preview permission or changing workspace removes the watch. The browser is read-only. OpenCode has separate tool rules.
+- **Runs** shows work that may have reached OpenCode before a restart. Inspect its events and external effects, open **Review interrupted request**, and state what remains. The action starts a new chat turn. Re-enable paused routines separately after review. Legacy runs without saved requests can still be inspected.
+
+## Operating requirements
 
 - Live agent quality/latency depends entirely on your OpenCode models and config.
   Whether shell/file actions trigger approval prompts depends on your OpenCode
   permission configuration; OpenBud's pause/resume path is proven hermetically and
   engages whenever the server asks.
-- No filesystem-watch triggers yet (webhook triggers + schedules cover event starts).
-- No OS notifications yet; attention surfaces in-app (badges, Runs tab, Settings).
+- Native alerts require the desktop process, a notification service and OS permission. A browser alone has in-app updates.
 - Background autonomy requires the app process to be alive (tray mode on desktop).
   Nothing runs while the computer is off; overdue routines fire once on next launch.
+
+### Browser acceptance
+
+With a release build, Python Playwright, Chromium and an absolute `OPENCODE_BIN`, run `python3 qa/browser_smoke.py`. Optionally set `CHROMIUM` to the executable, `AXE_JS` to a local axe-core script and `SCREENSHOTS` to a private output directory. The harness creates a temporary home and a loopback model. It switches models through the real picker and checks that inserting a text file only changes the draft. See [DESIGN.md](DESIGN.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md) for UI conventions and verification boundaries.

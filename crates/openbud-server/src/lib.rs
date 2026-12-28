@@ -722,6 +722,10 @@ fn guess_mime(path: &str) -> &'static str {
         "text/css; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
     } else if path.ends_with(".png") {
         "image/png"
     } else if path.ends_with(".json") {

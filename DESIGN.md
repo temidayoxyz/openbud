@@ -1,25 +1,30 @@
-# OpenBud interface
+# OpenBud design system
 
-People start with an empty workspace. Explain how OpenCode handles content and permissions, let them choose a model or continue offline, then let them create their first Bud. Show an optional first task with explicit submission language. Never seed a greeting, work history, priority, preference, or outstanding approval.
+Pip, a soft five-lobed violet Bud with two bright eyes, anchors the wordmark and desktop icon. The first screen shows illustrations of possible Buds. The database stays empty until the user chooses Create Bud. Avoid generated greetings, work history, activity counters without events and claims about what a model can do.
 
-## Foundations
+## Materials and type
 
-The source of truth is `web/src/index.css` and its Tailwind theme. Use the theme utilities for new screens.
+Tailwind primitives and semantic states live in `web/src/index.css`. Layout, glass materials and component treatments live in `web/src/glass.css`. Keep theme variables centralized there. A fresh profile starts in dark mode. The appearance control on setup and in navigation stores the choice locally.
 
 | Token | Light | Dark | Purpose |
 |---|---|---|---|
-| shell | #f6f7f9 | #15171c | Navigation and background |
-| surface | #ffffff | #1e2128 | Reading and editing |
-| ink | #20242b | #f0f1f6 | Main copy |
-| brand | #5246be | #bbb4ff | Links and icons |
-| selection | #eae9fc | #343151 | Current view |
-| action | #272e41 | #464077 | Solid controls and sent messages |
+| shell | #f0eff6 | #101014 | Navigation |
+| pane | #faf9fe | #0e0e12 | Main workspace |
+| surface | #ffffff | #1a191f | Editing surfaces |
+| ink | #1e1c29 | #f7f6fa | Text and primary buttons |
+| brand | #5742be | #c4b7ff | Links and icons |
+| muted | #5c5770 | #b9b6c7 | Supporting copy |
+| glass | #ffffffb8 | #222128aa | Composer, menus and inspector |
+| edge | #ffffffd9 | #ffffff21 | Highlight on raised surfaces |
+| selection | #e8e3ff | #ffffff13 | Current item |
+| action | #272e41 | #393244 | Sent messages |
 
-Use fixed indigo #5548c7 behind white primary button labels. Reserve rose for errors, amber for waiting, blue for execution and green for success. Always pair status colors with text. Honor the system theme until the user sets a local preference.
+Use the bundled Geist variable font with system sans-serif fallback. Use 14–16 px for reading and controls, 12–13 px for metadata, 30 px page titles and one responsive 30–46 px question on an empty conversation. Use monospace for paths and technical output. Lucide icons typically measure 16–20 px. Use a 4 px spacing grid, 12 px between related actions, 16 px panel padding and 24–32 px gutters. Controls use 10–14 px radii. Raised panes use 16–24 px with a thin highlight. Reserve 24–36 px backdrop blur and soft depth shadows for foreground controls and modal surfaces. Fade the sky texture toward reading areas and reduce it when messages arrive.
 
-- Use Inter when present, then platform sans-serif. Body text is 14–15 px, navigation 13 px, dense metadata 11–12 px and page titles 20–24 px. The initial welcome uses 30 px. Use monospace only for technical data.
-- Start with 4 px spacing increments. Prefer 12 px control gaps, 16 px group padding and 24–32 px page gutters. Use 8–12 px radii for controls and panels. Reserve 18 px and a soft shadow for the composer.
-- Use Lucide icons at 16–20 px. The sprout represents the application. Bud portraits are original 64-unit SVG drawings with a consistent eye line and 12 named color swatches. Keep avatar identifiers stable. Pair swatches with a check mark, accessible name and pressed state.
-- Use one primary action per setup step. Secondary choices are text or bordered controls. Destructive actions require an explicit label. Loading and offline states must retain context and editable drafts.
-- At 768 px the permanent sidebar replaces the drawer. The inspector overlays chat below 1024 px and opens initially at 1200 px. Keep the reading column near 42 rem and setup near 32 rem. Test again at 375 px with the keyboard open.
-- Use 150 ms transitions and respect reduced motion. Avoid motion unrelated to current state. Provide visible 2 px keyboard focus, native controls, labelled inputs, alert and status semantics and Escape dismissal. Aim for WCAG 2.2 AA and 44 px touch targets. Automated scans cannot replace keyboard and assistive technology testing.
+## Interaction
+
+- The launch experience pairs a live portrait with an explicit welcome, runtime and profile sequence. The 24 portraits and 12 swatches use stable identifiers. Preserve custom emoji. See [the artwork guide](art/README.md) for rendering and licensing.
+- The centered composer moves to the bottom of an active thread. Attachments insert editable text into the draft. The user reviews it before sending. ModelPicker filters OpenCode IDs and providers, shows the selected value and explains session changes.
+- Separate the personal chat status and Stop button from background work. Surface failures in Runs and use Tasks for approvals, check-ins and next scheduled work. The inspector opens on demand. Personal settings use a modal so the same controls can open from Memory.
+- Setup stacks at 900 px and below. Navigation collapses below 768 px. The inspector overlays chat below 1024 px. Test 375 px screens and long names. Keep the composer near 730 px and setup forms near 440 px.
+- Use 150–200 ms transitions. The idle portrait drifts 6 px over seven seconds. Disable animation under reduced motion. Pair status colors with text, label icon buttons and swatches, provide visible 2 px keyboard focus, and retain drafts on error. Native dialogs support Escape. Target WCAG AA and test keyboard access in addition to automated scans.
