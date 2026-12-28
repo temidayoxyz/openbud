@@ -1,6 +1,5 @@
 name: Desktop packages
 on:
-  workflow_call:
   push:
     branches: [main]
   pull_request:

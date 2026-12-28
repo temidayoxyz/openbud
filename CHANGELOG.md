@@ -4,7 +4,7 @@ All notable changes to OpenBud are documented here, following
 [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
-## 2.0.0 (unreleased)
+## [2.0.0](docs/releases/v2.0.0.md)
 
 - Start with an empty workspace and create the first Bud during onboarding. Existing profiles and schedules are preserved.
 - Choose from 24 portraits and 12 colors, switch models, search chat history and export conversations.

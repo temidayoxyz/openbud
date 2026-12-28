@@ -63,8 +63,8 @@ Check published versions and available desktop installers on the
 [GitHub Releases page](https://github.com/temidayoxyz/openbud/releases):
 
 - **Windows**: `OpenBud_*_x64-setup.exe` (NSIS) or `.msi`
-- **macOS**: `OpenBud_*.dmg` (unsigned — right-click → Open on first launch)
-- **Linux**: `OpenBud_*.AppImage` or `.deb`
+- **macOS** uses `*_aarch64.dmg` for Apple Silicon or `*_x64.dmg` for Intel. Builds are unsigned and not notarized.
+- **Linux x64** supports `.AppImage`, `.deb`, and `.rpm`.
 
 Choose **Install OpenCode 1.19.6** in setup or Settings, or use your own
 [OpenCode CLI](https://opencode.ai/docs/). Installation is optional. The installer
