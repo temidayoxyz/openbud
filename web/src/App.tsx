@@ -399,13 +399,17 @@ export default function App() {
     .filter((e) => e.kind === "text")
     .map((e) => String((e.payload as Record<string, unknown>).delta ?? ""))
     .join("");
-  const activityNotes = activeRunEvents
-    .filter((e) => e.kind !== "text")
-    .slice(-3)
-    .map((e) => {
-      const phase = String((e.payload as Record<string, unknown>).phase ?? "");
-      return `${e.kind}${phase ? ` ${phase}` : ""}`.trim();
-    });
+  const tools = new Map<string, string>();
+  for (const { kind, payload } of activeRunEvents) {
+    if (!kind.startsWith("session.tool.") || !payload.tool) continue;
+    const phase = kind.endsWith(".success")
+      ? "Complete"
+      : kind.endsWith(".failed")
+        ? "Failed"
+        : "Running";
+    tools.set(String(payload.callID), String(payload.tool) + " · " + phase);
+  }
+  const activityNotes = Array.from(tools.values()).slice(-3);
 
   const pendingTaskCount = tasks.filter(
     (t) => t.bucket === "needs_input" || t.bucket === "ready_for_review",
@@ -790,7 +794,7 @@ export default function App() {
                       {agent.name}
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
-                      {isWorking && (
+                      {isWorking && !pendingApprovals && (
                         <span
                           className="h-2 w-2 animate-pulse rounded-full bg-blue-500"
                           title="Working"
@@ -799,7 +803,7 @@ export default function App() {
                       {pendingApprovals > 0 && (
                         <span
                           className="h-2 w-2 rounded-full bg-amber-500"
-                          title={`${pendingApprovals} approval(s) needed`}
+                          title={`${pendingApprovals} request(s) pending`}
                         />
                       )}
                       {agent.unreadCount > 0 && (
@@ -1100,13 +1104,13 @@ function NavButton({
           : "text-neutral-500 hover:bg-black/[0.04]"
       }`}
       aria-pressed={active}
-      aria-label={badge ? `${label}, ${badge} active` : label}
     >
       {icon}
       <span>{label}</span>
       {badge !== undefined && badge > 0 && (
         <span className="absolute right-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[#3B82F6] px-1 text-[9px] font-bold text-white">
           {badge}
+          <span className="sr-only"> active</span>
         </span>
       )}
     </button>

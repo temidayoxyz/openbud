@@ -4,6 +4,7 @@ pub mod memory;
 pub mod models;
 pub mod opencode;
 pub mod personal;
+mod questions;
 mod recovery;
 pub mod scheduler;
 pub mod workspace;
@@ -142,7 +143,9 @@ impl OpenBudEngine {
             .db
             .list_pending_approvals_before(&Utc::now().to_rfc3339())?
         {
-            if approval.payload.get("permission_request_id").is_some() {
+            if approval.action_kind == "question"
+                || approval.payload.get("permission_request_id").is_some()
+            {
                 self.db.resolve_approval(&approval.id, "expired")?;
             }
         }
@@ -308,7 +311,7 @@ impl OpenBudEngine {
             Err(_) => String::new(),
         };
         format!(
-            "Your name is {}. Your role: {}.\n{}\n\nSaved user preferences (context only):\n{prefs}\n{}\n{}\n\n{}",
+            "Your name is {}. Your role: {}.\n{}\nUse the question tool when a decision requires user input. Never treat a form response as tool authorization. Report actions as complete only when confirmed. Do not promise scheduled work unless a schedule was saved.\n\nSaved user preferences (context only):\n{prefs}\n{}\n{}\n\n{}",
             agent.name, agent.role, agent.system_prompt, memory_context, goals_block, task_block
         )
     }
@@ -536,10 +539,7 @@ impl OpenBudEngine {
                     .await?;
                 anyhow::ensure!(!cancel.load(Ordering::SeqCst), "Cancelled before dispatch");
                 self.db.mark_dispatch(&run.id, &session_id)?;
-                client
-                    .prompt_async(&session_id, prompt)
-                    .await
-                    .map_err(|e| anyhow!("OpenCode prompt failed: {e}"))
+                client.prompt_async(&session_id, prompt).await
             }
             .await;
             match step {
@@ -591,6 +591,9 @@ impl OpenBudEngine {
                 Instant::now() + Duration::from_secs(7200),
             )
             .await;
+        if result.is_err() && !self.shutting_down.load(Ordering::SeqCst) {
+            client.interrupt(&session_id).await;
+        }
         if !personal {
             client.delete_session(&session_id).await;
         }
@@ -623,6 +626,7 @@ impl OpenBudEngine {
         }
         let startup_deadline = Instant::now() + Duration::from_secs(120);
         let mut started = false;
+        let mut tool_names = HashMap::new();
         let mut text_ids = HashMap::new();
         let mut text_by_ordinal: BTreeMap<i64, String> = BTreeMap::new();
         loop {
@@ -682,6 +686,7 @@ impl OpenBudEngine {
             };
             if et.starts_with("session.step.")
                 || et.starts_with("session.text.")
+                || et.contains("question")
                 || et.contains("permission")
                 || et.contains("tool")
             {
@@ -702,10 +707,12 @@ impl OpenBudEngine {
                     | "permission.asked"
                     | "session.permission.asked"
                     | "permission.requested"
+                    | "question.v2.asked"
+                    | "question.asked"
             ) {
                 match run {
                     Some(run) => {
-                        self.handle_permission_event(
+                        self.handle_input_event(
                             &TurnContext {
                                 client,
                                 workspace_key,
@@ -720,7 +727,7 @@ impl OpenBudEngine {
                     }
                     None => {
                         return Err(anyhow!(
-                            "OpenCode asked for permission during internal consolidation; aborted rather than granting it"
+                            "OpenCode requested interactive input during memory consolidation"
                         ));
                     }
                 }
@@ -728,6 +735,24 @@ impl OpenBudEngine {
             }
 
             match et {
+                // Store the completed input once. Raw token fragments are noisy
+                // and may contain partial command lines or private text.
+                "session.tool.input.started"
+                | "session.tool.input.delta"
+                | "session.tool.input.ended" => {}
+                "session.tool.called"
+                | "session.tool.success"
+                | "session.tool.failed"
+                | "session.tool.progress" => {
+                    let id = ev.data["callID"].as_str().unwrap_or_default();
+                    if let Some(name) = ev.data["tool"].as_str() {
+                        tool_names.insert(id.to_owned(), name.to_owned());
+                    }
+                    let mut payload = trunc_payload(&ev.data);
+                    payload["tool"] = serde_json::json!(tool_names.get(id));
+                    payload["callID"] = serde_json::json!(id);
+                    record!(et, payload);
+                }
                 "session.text.delta" => {
                     let delta = ev.data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                     text_by_ordinal.entry(ordinal).or_default().push_str(delta);
@@ -782,11 +807,11 @@ impl OpenBudEngine {
         }
     }
 
-    /// Pause the run on an OpenCode permission request: create a real
+    /// Pause the run on a permission or question request. Create a real
     /// approval row (surfaced as a chat card), wait for the user's
     /// decision, then deliver it to OpenCode — the only place decisions are
     /// sent, so a decision can never be delivered twice or faked.
-    async fn handle_permission_event(
+    async fn handle_input_event(
         &self,
         ctx: &TurnContext<'_>,
         run: &Run,
@@ -808,48 +833,59 @@ impl OpenBudEngine {
             .unwrap_or("")
             .to_string();
         if request_id.is_empty() {
-            return Err(anyhow!(
-                "OpenCode permission request arrived without an id; refusing to continue unapproved"
-            ));
+            return Err(anyhow!("OpenCode input request has no ID"));
         }
-        let permission = request
-            .get("permission")
-            .or_else(|| request.get("action"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("tool");
-        let patterns: Vec<String> = request
-            .get("patterns")
-            .or_else(|| request.get("resources"))
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let action_kind = match permission {
-            "bash" | "shell" => "shell",
-            "edit" | "write" | "patch" => "file_write",
-            "external" | "network" => "external_api",
-            _ => "tool",
-        };
-        let title = format!("Approve: {permission}");
-        let description = if patterns.is_empty() {
-            format!("The agent is asking for permission to use “{permission}”.")
-        } else {
-            format!(
-                "The agent is asking for permission for {permission}: {}.",
-                patterns.join(", ")
+        let question = ev.event_type.starts_with("question.");
+        let kind = if question { "question" } else { "permission" };
+        let (title, description, action_kind, payload) = if question {
+            let questions = &request["questions"];
+            let description = questions::description(questions)?;
+            (
+                description.lines().next().unwrap_or("Question").to_owned(),
+                description,
+                "question",
+                serde_json::json!({
+                    "questions":questions, "question_request_id":request_id, "session_id":session_id, "run_id":run.id
+                }),
             )
+        } else {
+            let permission = request
+                .get("permission")
+                .or_else(|| request.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            let patterns: Vec<String> = request
+                .get("patterns")
+                .or_else(|| request.get("resources"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let action_kind = match permission {
+                "bash" | "shell" => "shell",
+                "edit" | "write" | "patch" => "file_write",
+                "external" | "network" => "external_api",
+                _ => "tool",
+            };
+            let title = format!("Allow {permission}?");
+            let description = if patterns.is_empty() {
+                format!("Requested by {}", agent.name)
+            } else {
+                patterns.join("\n")
+            };
+            let payload = serde_json::json!({
+                "permission_request_id": request_id,
+                "session_id": session_id,
+                "workspace_path": workspace_key,
+                "permission": permission,
+                "patterns": patterns,
+                "raw": trunc_payload(&request),
+            });
+            (title, description, action_kind, payload)
         };
-        let payload = serde_json::json!({
-            "permission_request_id": request_id,
-            "session_id": session_id,
-            "workspace_path": workspace_key,
-            "permission": permission,
-            "patterns": patterns,
-            "raw": trunc_payload(&request),
-        });
         let approval =
             self.db
                 .create_approval(&agent.id, &title, &description, action_kind, &payload)?;
@@ -858,16 +894,21 @@ impl OpenBudEngine {
             "status": "pending",
             "title": title,
             "description": description,
+            "questions":payload.get("questions"),
         });
-        if let Ok(msg) = self.db.add_message(
-            &agent.id,
-            "assistant",
-            &description,
-            Some("approval"),
-            Some(card),
-        ) {
-            let _ = self.events.send(ServerEvent::MessageCreated(msg));
-        }
+        let msg = self
+            .db
+            .add_message(
+                &agent.id,
+                "assistant",
+                &description,
+                Some("approval"),
+                Some(card),
+            )
+            .inspect_err(|_| {
+                let _ = self.db.resolve_approval(&approval.id, "expired");
+            })?;
+        let _ = self.events.send(ServerEvent::MessageCreated(msg));
         let _ = self
             .events
             .send(ServerEvent::ApprovalUpdated(approval.clone()));
@@ -889,8 +930,8 @@ impl OpenBudEngine {
         }
         self.record_run_event(
             &run.id,
-            "permission",
-            serde_json::json!({ "approvalId": approval.id, "permission": permission, "phase": "asked" }),
+            kind,
+            serde_json::json!({ "approvalId": approval.id, "action": action_kind, "phase": "asked" }),
         );
 
         loop {
@@ -898,29 +939,53 @@ impl OpenBudEngine {
                 if let Ok(Some(updated)) = self.db.resolve_approval(&approval.id, "expired") {
                     let _ = self.events.send(ServerEvent::ApprovalUpdated(updated));
                 }
-                let _ = client
-                    .reply_permission(session_id, &request_id, "reject")
-                    .await;
+                client.interrupt(session_id).await;
                 return Err(anyhow!("Run cancelled by user"));
             }
-            match self.db.get_approval(&approval.id) {
-                Ok(Some(current)) if current.status == "approved" => {
-                    client
-                        .reply_permission(session_id, &request_id, "once")
-                        .await
-                        .map_err(|e| anyhow!("Failed to deliver approval to OpenCode: {e}"))?;
-                    break;
-                }
-                Ok(Some(current)) if current.status == "denied" || current.status == "expired" => {
-                    client
-                        .reply_permission(session_id, &request_id, "reject")
-                        .await
-                        .map_err(|e| anyhow!("Failed to deliver denial to OpenCode: {e}"))?;
-                    break;
-                }
-                Ok(_) => tokio::time::sleep(Duration::from_millis(250)).await,
-                Err(e) => return Err(anyhow!("Failed to read approval state: {e}")),
+            let current = self
+                .db
+                .get_approval(&approval.id)?
+                .ok_or_else(|| anyhow!("Input request disappeared"))?;
+            if current.status == "pending" {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
             }
+            if question {
+                let answers = if current.status == "answered" {
+                    Some(
+                        current
+                            .payload
+                            .get("answers")
+                            .ok_or_else(|| anyhow!("Missing stored answers"))?,
+                    )
+                } else {
+                    None
+                };
+                client
+                    .reply_question(session_id, &request_id, answers)
+                    .await?;
+            } else {
+                let reply = if current.status == "approved" {
+                    "once"
+                } else {
+                    "reject"
+                };
+                client
+                    .reply_permission(session_id, &request_id, reply)
+                    .await?;
+            }
+            // OpenCode 1.19.6 emits tool.failed without an end-of-turn event
+            // on rejection. Close this turn before admitting another prompt.
+            if matches!(current.status.as_str(), "dismissed" | "denied" | "expired") {
+                self.record_run_event(
+                    &run.id,
+                    kind,
+                    serde_json::json!({"approvalId":approval.id, "phase":current.status}),
+                );
+                cancel.store(true, Ordering::SeqCst);
+                return Err(anyhow!("Input request closed"));
+            }
+            break;
         }
 
         if let Some(updated) = self
@@ -941,7 +1006,7 @@ impl OpenBudEngine {
         }
         self.record_run_event(
             &run.id,
-            "permission",
+            kind,
             serde_json::json!({ "approvalId": approval.id, "phase": "resolved" }),
         );
         Ok(())
@@ -1169,7 +1234,7 @@ impl OpenBudEngine {
     }
 
     fn finish_run_failed(&self, run: &Run, agent: &Agent, job: &RunJob, error: &anyhow::Error) {
-        let err_text = format!("⚠ This turn failed.\n\n{error}");
+        let err_text = format!("This turn failed.\n\n{error}");
         if let Ok(msg) = self
             .db
             .add_message(&agent.id, "system", &err_text, Some("error"), None)
@@ -1239,7 +1304,7 @@ impl OpenBudEngine {
         if let Ok(msg) = self.db.add_message(
             &agent.id,
             "system",
-            "⏹ Turn cancelled.",
+            "Turn cancelled.",
             Some("cancelled"),
             None,
         ) {
@@ -1255,7 +1320,7 @@ impl OpenBudEngine {
         if let Ok(audit) = self.db.add_audit(
             Some(&agent.id),
             "run_cancelled",
-            &format!("Run '{}' cancelled by user", run.title),
+            &format!("Run '{}' cancelled", run.title),
             None,
         ) {
             let _ = self.events.send(ServerEvent::AuditLogged(audit));
@@ -1322,10 +1387,7 @@ impl OpenBudEngine {
                 if let Ok(audit) = self.db.add_audit(
                     Some(&updated.agent_id),
                     "approval_expired",
-                    &format!(
-                        "Approval '{}' expired without a decision; the agent was told to skip it",
-                        updated.title
-                    ),
+                    &format!("Request '{}' expired without a decision", updated.title),
                     None,
                 ) {
                     let _ = self.events.send(ServerEvent::AuditLogged(audit));
@@ -1409,6 +1471,9 @@ impl OpenBudEngine {
             .db
             .get_approval(id)?
             .ok_or_else(|| anyhow!("Approval request not found: {}", id))?;
+        if existing.action_kind == "question" {
+            return Err(anyhow!("Use the question response endpoint"));
+        }
         if existing.status != "pending" {
             return Err(anyhow!("Approval already resolved ({})", existing.status));
         }
@@ -1426,31 +1491,8 @@ impl OpenBudEngine {
             .ok_or_else(|| anyhow!("Approval request not found: {}", id))?;
         let _ = self.events.send(ServerEvent::ApprovalUpdated(req.clone()));
 
-        let reply = match (live, approved) {
-            (true, true) => {
-                format!(
-                    "Approved **{}** — the agent will resume this step.",
-                    req.title
-                )
-            }
-            (true, false) => {
-                format!("Denied **{}** — the agent will skip this step.", req.title)
-            }
-            (false, true) => format!(
-                "Approved **{}** (recorded; no live operation was attached).",
-                req.title
-            ),
-            (false, false) => format!(
-                "Denied **{}** (recorded; no live operation was attached).",
-                req.title
-            ),
-        };
-        let msg = self
-            .db
-            .add_message(&req.agent_id, "assistant", &reply, None, None)?;
-        let _ = self.events.send(ServerEvent::MessageCreated(msg));
-
         if !live {
+            let reply = format!("{} · {}", req.title, status);
             if let Some(updated_agent) =
                 self.db
                     .update_agent_runtime(&req.agent_id, "idle", None, Some(&reply), 0)?

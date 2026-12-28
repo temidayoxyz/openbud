@@ -24,7 +24,7 @@ openbud (Cargo workspace)
   failed / interrupted / cancelled. At startup, only requests known to be unsent are requeued.
   Review uncertain work under Runs before giving new instructions.
 - **OpenCode integration** uses the v2 streaming API (`/api/session`, async
-  `/prompt`, `/api/event`, `/interrupt`, permission replies). There is no blocking
+  `/prompt`, `/api/event`, `/interrupt`, permission and question replies). There is no blocking
   60-second prompt path and **no silent fallback**: if OpenCode is unreachable, the run
   fails with a recorded, visible error.
 - **Server pool**: one `opencode serve` per workspace directory, spawned and supervised
@@ -32,9 +32,7 @@ openbud (Cargo workspace)
   passwords via `OPENCODE_SERVER_PASSWORD`). After the managed copy, OpenBud searches
   PATH (`.exe`/`.cmd`/`.bat`), `%APPDATA%\npm`, and `~/.opencode/bin`; override with
   `OPENCODE_BIN`.
-- **Approvals**: OpenCode `permission.asked` events pause the run, surface an approval
-  card, and resume/reject only when your decision is actually delivered back. Decisions
-  expire after 10 minutes (auto-reject).
+- **Questions and approvals** appear in Chat and Tasks. Submit single choices, multiple choices or custom answers where offered. Only **Allow once** grants a requested tool permission. Denying, dismissing or leaving a request unanswered for 10 minutes stops the turn. A browser reload restores a pending form. A server restart expires it and leaves interrupted work for review in Runs.
 - **Memory**: file-backed, in two scopes — shared user files and per-agent files under
   `memory/agents/<agent-id>/`. Prompts receive a *ranked, bounded* selection (relevance
   + recency + scope, with provenance), for chats and routines alike. **Dreaming** is a
@@ -179,8 +177,7 @@ Open the Bud inspector and choose **Memory, alerts & files**. New Buds start wit
 
 - Live agent quality/latency depends entirely on your OpenCode models and config.
   Whether shell/file actions trigger approval prompts depends on your OpenCode
-  permission configuration; OpenBud's pause/resume path is proven hermetically and
-  engages whenever the server asks.
+  permission configuration. The integration test explicitly configures `bash` to ask.
 - Native alerts require the desktop process, a notification service and OS permission. A browser alone has in-app updates.
 - Background autonomy requires the app process to be alive (tray mode on desktop).
   Nothing runs while the computer is off; overdue routines fire once on next launch.
@@ -188,3 +185,6 @@ Open the Bud inspector and choose **Memory, alerts & files**. New Buds start wit
 ### Browser acceptance
 
 With a release build, Python Playwright, Chromium and an absolute `OPENCODE_BIN`, run `python3 qa/browser_smoke.py`. Optionally set `CHROMIUM` to the executable, `AXE_JS` to a local axe-core script and `SCREENSHOTS` to a private output directory. The harness creates a temporary home and a loopback model. It switches models through the real picker and checks that inserting a text file only changes the draft. See [DESIGN.md](DESIGN.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md) for UI conventions and verification boundaries.
+
+
+Run `python3 qa/interaction_smoke.py` with the same environment to exercise structured questions, ordered answers, reload, dismissal, cancellation, restart and per-command approval. It uses a temporary workspace and a loopback model that requests a harmless `printf openbud-ok` command. The model is a fixture. The server, OpenCode, browser and shell are real.

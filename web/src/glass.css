@@ -1255,3 +1255,61 @@ body,
     background: var(--pane);
   }
 }
+
+.question-card {
+  width: min(100%, 470px);
+  display: grid;
+  gap: 20px;
+  padding: 20px;
+  margin-top: 8px;
+  background: var(--glass);
+  border: 1px solid var(--edge);
+  border-radius: 18px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.question-card fieldset {
+  min-width: 0;
+}
+.question-card legend,
+.question-card strong {
+  font-weight: 580;
+  margin-bottom: 6px;
+}
+.question-card label {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 2px;
+  cursor: pointer;
+}
+.question-card small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.question-card input {
+  accent-color: var(--color-brand);
+}
+.question-card input[type="text"] {
+  display: block;
+  margin-top: 6px;
+  width: 100%;
+  background: var(--pane);
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  padding: 9px 12px;
+}
+.question-card button {
+  min-height: 38px;
+  font-weight: 530;
+}
+.question-card button[type="submit"] {
+  padding: 8px 16px;
+  border-radius: 20px;
+  background: var(--color-ink);
+  color: var(--pane);
+}
+.question-card button:disabled {
+  opacity: 0.54;
+}

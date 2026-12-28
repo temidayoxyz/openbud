@@ -13,6 +13,9 @@ Baseline `temidayoxyz/openbud` at `ddad2b7`. Scope includes the Rust engine, SQL
 
 | Finding | Root cause and action |
 |---|---|
+| Missing interactive input | A real question tool call left the run running without a form. Route question events into durable cards, validate ordered answers and send them through the originating session. |
+| Rejection stalled the chat queue | The runtime sent a failed tool event without a terminal step on dismissal and denial. Explicitly end those turns after delivering the rejection. |
+| Missing session retry | Wrapping the prompt error in formatted text erased its typed 404 cause. Preserve the cause so only a missing saved session gets a fresh session. |
 | Session crossover | Queued work read the Bud before waiting. Read after the lock. Reject events without a matching session ID. Routine executions use separate sessions and leave the personal conversation pointer intact. |
 | Duplicate side effects | A general prompt error caused a second submission. Only retry a missing saved session on HTTP 404. Routine admission now uses one conditional INSERT. Approval decisions update pending records only. Failed routines can still retry, so design side effects to be idempotent. |
 | Stream and cancellation | The 60-second client deadline applied to long SSE streams. Use a separate stream deadline, wake idle receivers to check cancellation, buffer bytes through line boundaries and stop readers when receivers close. |

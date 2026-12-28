@@ -162,6 +162,11 @@ export const api = {
     }),
 
   listApprovals: () => req<ApprovalRequest[]>("/approvals"),
+  answerQuestion: (id:string, answers:string[][]|null) =>
+    req<ApprovalRequest>(`/questions/${id}`, {
+      method:"POST", body: JSON.stringify(answers === null ? {reject:true} : {answers}),
+    }),
+
   resolveApproval: (id: string, approved: boolean) =>
     req<ApprovalRequest>(`/approvals/${id}/resolve`, {
       method: "POST",

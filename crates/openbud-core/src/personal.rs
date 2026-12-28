@@ -282,10 +282,9 @@ impl OpenBudEngine {
     }
     pub fn notification(&self, event: &ServerEvent) -> Option<&'static str> {
         let (id, body) = match event {
-            ServerEvent::ApprovalUpdated(a) if a.status == "pending" => (
-                &a.agent_id,
-                "A Bud needs your approval. Open chat to review.",
-            ),
+            ServerEvent::ApprovalUpdated(a) if a.status == "pending" => {
+                (&a.agent_id, "A Bud needs your input. Open chat to review.")
+            }
             ServerEvent::TaskUpdated(t)
                 if t.bucket == "needs_input" && t.subtitle.starts_with("Follow-up") =>
             {

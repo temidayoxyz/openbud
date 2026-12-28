@@ -1,3 +1,4 @@
+import { QuestionCard } from "./QuestionCard";
 import { ModelPicker } from "./ModelPicker";
 import { BudAvatar } from "./BudAvatar";
 import { useEffect, useRef, useState } from "react";
@@ -126,7 +127,7 @@ export function ChatThread({
   const runStatusLabel = !activeRun
     ? null
     : activeRun.status === "waiting_approval"
-      ? "Waiting for your approval"
+      ? "Needs input"
       : activeRun.status === "queued"
         ? "Queued"
         : "Working";
@@ -237,24 +238,26 @@ export function ChatThread({
                     {agent.name}
                   </div>
                 )}
-                <div
-                  className={`max-w-[85%] rounded-xl px-4 py-2.5 text-[14px] leading-relaxed ${
-                    isUser
-                      ? "bg-action text-white rounded-br-md whitespace-pre-wrap"
-                      : isError
-                        ? "bg-rose-50 text-rose-800 border border-rose-200 rounded-bl-md whitespace-pre-wrap"
-                        : isCancelled
-                          ? "bg-neutral-100 text-neutral-600 rounded-bl-md whitespace-pre-wrap"
-                          : "text-ink !px-0"
-                  }`}
-                  role={isError ? "alert" : undefined}
-                >
-                  {isUser || isError || isCancelled ? (
-                    msg.content
-                  ) : (
-                    <Markdown>{msg.content}</Markdown>
-                  )}
-                </div>
+                {msg.cardType !== "approval" && (
+                  <div
+                    className={`max-w-[85%] rounded-xl px-4 py-2.5 text-[14px] leading-relaxed ${
+                      isUser
+                        ? "bg-action text-white rounded-br-md whitespace-pre-wrap"
+                        : isError
+                          ? "bg-rose-50 text-rose-800 border border-rose-200 rounded-bl-md whitespace-pre-wrap"
+                          : isCancelled
+                            ? "bg-neutral-100 text-neutral-600 rounded-bl-md whitespace-pre-wrap"
+                            : "text-ink !px-0"
+                    }`}
+                    role={isError ? "alert" : undefined}
+                  >
+                    {isUser || isError || isCancelled ? (
+                      msg.content
+                    ) : (
+                      <Markdown>{msg.content}</Markdown>
+                    )}
+                  </div>
+                )}
 
                 {(msg.cardType === "digest" || msg.cardType === "routine") &&
                   msg.cardPayload && (
@@ -280,47 +283,52 @@ export function ChatThread({
                     </div>
                   )}
 
-                {msg.cardType === "approval" && msg.cardPayload && (
-                  <ApprovalCard
-                    payload={msg.cardPayload}
-                    onResolve={onResolveApproval}
-                  />
-                )}
+                {msg.cardType === "approval" &&
+                  msg.cardPayload &&
+                  (Array.isArray(msg.cardPayload.questions) ? (
+                    <QuestionCard payload={msg.cardPayload} />
+                  ) : (
+                    <ApprovalCard
+                      payload={msg.cardPayload}
+                      onResolve={onResolveApproval}
+                    />
+                  ))}
               </div>
             );
           })}
 
           {/* Live streaming preview for the active run */}
-          {activeRun && (
-            <div className="flex flex-col items-start" aria-live="polite">
-              <div className="max-w-[85%] rounded-xl rounded-bl-md border border-dashed border-black/15 bg-shell px-4 py-2.5 text-[14px] leading-relaxed text-ink">
-                {streamingText ? (
-                  <Markdown>{streamingText}</Markdown>
-                ) : (
-                  <span className="inline-flex items-center gap-2 text-neutral-500">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />
-                    {activeRun.status === "queued"
-                      ? "Queued…"
-                      : activeRun.status === "waiting_approval"
-                        ? "Paused — waiting for your approval below"
-                        : "Working…"}
-                  </span>
+          {activeRun &&
+            (activeRun.status !== "waiting_approval" || streamingText) && (
+              <div className="flex flex-col items-start" aria-live="polite">
+                <div className="max-w-[85%] rounded-xl rounded-bl-md border border-dashed border-black/15 bg-shell px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                  {streamingText ? (
+                    <Markdown>{streamingText}</Markdown>
+                  ) : (
+                    <span className="inline-flex items-center gap-2 text-neutral-500">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-600" />
+                      {activeRun.status === "queued"
+                        ? "Queued…"
+                        : activeRun.status === "waiting_approval"
+                          ? "Waiting for input"
+                          : "Working…"}
+                    </span>
+                  )}
+                </div>
+                {activityNotes.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {activityNotes.map((note, i) => (
+                      <span
+                        key={i}
+                        className="rounded-md bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-neutral-500"
+                      >
+                        {note}
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
-              {activityNotes.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {activityNotes.map((note, i) => (
-                    <span
-                      key={i}
-                      className="rounded-md bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-neutral-500"
-                    >
-                      {note}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+            )}
 
           <div ref={bottomRef} />
         </div>
@@ -480,8 +488,7 @@ export function ChatThread({
         )}
         {activeRun && (
           <p className="mx-auto mt-1.5 max-w-2xl text-[11px] text-neutral-400">
-            This Bud is working on your last message. You can keep typing. New
-            messages queue behind it.
+            New messages will queue.
           </p>
         )}
       </div>
@@ -509,7 +516,7 @@ function ApprovalCard({
         </div>
         <div className="min-w-0 flex-1">
           <p className="text-[13px] font-semibold text-neutral-900">{title}</p>
-          <p className="mt-1 text-xs leading-relaxed text-neutral-500">
+          <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-neutral-500">
             {description}
           </p>
         </div>
@@ -520,16 +527,16 @@ function ApprovalCard({
           <button
             onClick={() => void onResolve(approvalId, false)}
             className="flex-1 rounded-xl border border-black/[0.1] bg-surface px-3 py-2 text-xs font-medium text-neutral-700 transition hover:bg-neutral-50"
-            aria-label={`Deny: ${title}`}
+            aria-label={`Deny and stop · ${title}`}
           >
-            Not now
+            Deny and stop
           </button>
           <button
             onClick={() => void onResolve(approvalId, true)}
             className="flex-1 rounded-xl bg-action px-3 py-2 text-xs font-medium text-white transition hover:bg-neutral-800"
-            aria-label={`Approve: ${title}`}
+            aria-label={`Allow once for ${title}`}
           >
-            Allow
+            Allow once
           </button>
         </div>
       ) : (
@@ -540,7 +547,7 @@ function ApprovalCard({
             </span>
           ) : status === "expired" ? (
             <span className="inline-flex items-center gap-1 text-neutral-500">
-              <Clock className="h-3.5 w-3.5" /> Expired — Bud told to skip
+              <Clock className="h-3.5 w-3.5" /> Expired
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 text-neutral-500">

@@ -64,7 +64,7 @@ export function TasksFeedView({
         <div className="space-y-6">
           {pending.length > 0 && (
             <section>
-              <h2>Awaiting approval</h2>
+              <h2>Needs input</h2>
               {pending.map((a) => (
                 <button
                   className="queue-item"

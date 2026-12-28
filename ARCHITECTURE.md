@@ -14,8 +14,14 @@ SQLite stores a UUID, name, role, instructions, avatar, workspace, model, activi
 2. Axum checks loopback authority, origin and token. The engine writes the message, composes a prompt with identity, ranked scoped memory, active goals and the request, and creates a queued run.
 3. Each Bud has separate Tokio locks for personal chat and routine execution. Turns in each group serialize. The two groups can run concurrently, as can other Buds. Each executor rereads the agent under the lock and checks cancellation. OpenCode processes are pooled per workspace with Basic auth for managed children.
 4. Subscribe before submitting. Choose an explicit model or configured default, enqueue through the v2 prompt API, then filter events by session. Text deltas stream into the event log. The collector uses final text blocks for the persisted reply. A tool step alone is not completion.
-5. A permission request creates a pending decision and a chat card. The waiting executor sends the decision to OpenCode. Cancellation, expiry and boot recovery close stale decisions. Whether a tool asks for permission comes from OpenCode configuration.
+5. A permission or question request creates a pending decision and a chat card. The waiting executor sends the decision to OpenCode. Cancellation, expiry and boot recovery close stale decisions. Whether a tool asks for permission comes from OpenCode configuration.
 6. Completion writes messages and run state. Routines also produce review tasks and update their schedule. A lost stream or empty reply fails visibly. The recovery policy below determines what happens on restart.
+
+## Human input
+
+OpenCode 1.19.6 emits `question.v2.asked` with an ordered list of fields. OpenBud uses the existing waiting state and distinguishes questions by `action_kind`. The UI posts ordered arrays of labels or custom text to `POST /api/questions/{id}`. Dismissal sends `{"reject":true}`. The engine rejects wrong request types, missing fields, illegal choices and repeated decisions. One SQLite transaction updates both the pending record and the chat card. Only the waiting executor posts to the session-specific OpenCode question reply or reject endpoint. A saved answer records the user's decision. The run separately reports delivery errors and the eventual outcome. Tool results stay in Runs, including error details and bounded output.
+
+OpenChamber's [question input parsing](https://github.com/openchamber/openchamber/blob/main/packages/ui/src/lib/opencode/questionInput.ts) and [recovery handling](https://github.com/openchamber/openchamber/blob/main/packages/ui/src/sync/recoverable-questions.ts) informed the comparison. OpenBud checks the pinned runtime's own `/doc` contract and deliberately closes orphaned requests after a server restart. It does not silently answer or replay them.
 
 ## Memory and independent work
 

@@ -26,6 +26,24 @@ function eventSummary(ev: RunEvent): string {
   const p = ev.payload as Record<string, unknown>;
   if (ev.kind === "text") return String(p.delta ?? "");
   if (ev.kind === "reasoning") return `reasoning: ${String(p.delta ?? "")}`;
+  if (ev.kind.startsWith("session.tool.")) {
+    const content = Array.isArray(p.content)
+      ? p.content
+          .map((part) => part.text)
+          .filter(Boolean)
+          .join("\n")
+      : "";
+    const status = ev.kind.split(".").pop();
+    const details =
+      content ||
+      (p.error as { message?: string })?.message ||
+      p.preview ||
+      (p.input ? JSON.stringify(p.input) : "");
+    return [String(p.tool ?? "Tool") + " · " + status, details]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (ev.kind === "question") return "Question · " + String(p.phase);
   if (ev.kind === "permission") return `permission · ${String(p.phase ?? "")}`;
   if (ev.kind === "status") return `status · ${String(p.phase ?? "")}`;
   return `${ev.kind} · ${JSON.stringify(p).slice(0, 180)}`;
@@ -130,7 +148,9 @@ export function RunsView({
                         "bg-neutral-100 text-neutral-600"
                       }`}
                     >
-                      {run.status.replace(/_/g, " ")}
+                      {run.status === "waiting_approval"
+                        ? "Needs input"
+                        : run.status}
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium text-ink">
@@ -213,7 +233,7 @@ export function RunsView({
                           <span className="w-8 shrink-0 text-right font-mono text-neutral-300">
                             {ev.seq}
                           </span>
-                          <span className="min-w-0 flex-1 break-words font-mono text-neutral-600">
+                          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-neutral-600">
                             {eventSummary(ev)}
                           </span>
                         </li>

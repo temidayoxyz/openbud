@@ -370,6 +370,27 @@ impl OpenCodeClient {
         Ok(())
     }
 
+    pub async fn reply_question(
+        &self,
+        session: &str,
+        request: &str,
+        answers: Option<&Value>,
+    ) -> Result<()> {
+        let action = if answers.is_some() { "reply" } else { "reject" };
+        let mut req = self.http.post(format!(
+            "{}/api/session/{session}/question/{request}/{action}",
+            self.base_url
+        ));
+        if let Some(values) = answers {
+            req = req.json(&json!({"answers":values}));
+        }
+        let response = req.send().await?;
+        if !response.status().is_success() {
+            bail!("OpenCode question {action} returned {}", response.status());
+        }
+        Ok(())
+    }
+
     pub async fn mcp_status(&self) -> Result<std::collections::BTreeMap<String, String>> {
         let raw: Value = self
             .http

@@ -150,6 +150,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}/bucket", post(update_task_bucket))
         .route("/approvals", get(list_approvals))
+        .route("/questions/{id}", post(answer_question))
         .route("/approvals/{id}/resolve", post(resolve_approval))
         .route("/connectors", get(list_connectors))
         .route("/connectors/{id}/toggle", post(toggle_connector))
@@ -606,6 +607,30 @@ async fn list_approvals(
         .map_err(internal_err)
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum QuestionBody {
+    Reply { answers: Vec<Vec<String>> },
+    Reject { reject: bool },
+}
+
+async fn answer_question(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<QuestionBody>,
+) -> Result<Json<ApprovalRequest>, (StatusCode, String)> {
+    let answers = match body {
+        QuestionBody::Reply { answers } => Some(answers),
+        QuestionBody::Reject { reject: true } => None,
+        _ => return Err((StatusCode::BAD_REQUEST, "Missing answers".into())),
+    };
+    state
+        .engine
+        .answer_question(&id, answers)
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))
+}
+
 async fn resolve_approval(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -616,7 +641,7 @@ async fn resolve_approval(
         .resolve_approval(&id, body.approved)
         .await
         .map(Json)
-        .map_err(internal_err)
+        .map_err(|err| (StatusCode::CONFLICT, err.to_string()))
 }
 
 async fn list_connectors(

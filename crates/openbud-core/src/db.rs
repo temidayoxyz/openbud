@@ -227,8 +227,8 @@ impl Database {
             id: id.clone(),
             name: req.name,
             role: req.role.clone(),
-            avatar_emoji: req.avatar_emoji.unwrap_or_else(|| "✨".to_string()),
-            avatar_color: req.avatar_color.unwrap_or_else(|| "#6366F1".to_string()),
+            avatar_emoji: req.avatar_emoji.unwrap_or_else(|| "bud:Pip".to_string()),
+            avatar_color: req.avatar_color.unwrap_or_else(|| "#a797ff".to_string()),
             system_prompt: req.system_prompt.unwrap_or_else(|| {
                 format!("You are a persistent OpenBud companion. Role: {}", req.role)
             }),
@@ -787,11 +787,21 @@ impl Database {
     }
 
     pub fn resolve_approval(&self, id: &str, status: &str) -> Result<Option<ApprovalRequest>> {
+        self.resolve_input(id, status, None)
+    }
+
+    pub(crate) fn resolve_input(
+        &self,
+        id: &str,
+        status: &str,
+        answers: Option<&[Vec<String>]>,
+    ) -> Result<Option<ApprovalRequest>> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
         let changed = conn.execute(
-            "UPDATE approvals SET status = ?2, resolved_at = ?3 WHERE id = ?1 AND status='pending'",
-            params![id, status, now],
+            "UPDATE approvals SET status = ?2, resolved_at = ?3, payload = CASE WHEN ?4 IS NULL THEN payload ELSE json_set(payload, '$.answers', json(?4)) END WHERE id = ?1 AND status='pending'",
+            params![id, status, now, answers.map(serde_json::to_string).transpose()?],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -810,6 +820,9 @@ impl Database {
         for (msg_id, payload_str) in msg_rows {
             if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                 if let Some(obj) = val.as_object_mut() {
+                    if let Some(values) = answers {
+                        obj.insert("answers".into(), serde_json::to_value(values)?);
+                    }
                     obj.insert(
                         "status".to_string(),
                         serde_json::Value::String(status.to_string()),
@@ -839,7 +852,11 @@ impl Database {
                 resolved_at: r.get(8)?,
             })
         })?;
-        Ok(rows.next().transpose()?)
+        let result = rows.next().transpose()?;
+        drop(rows);
+        drop(stmt);
+        conn.commit()?;
+        Ok(result)
     }
 
     pub fn list_connectors(&self) -> Result<Vec<Connector>> {
