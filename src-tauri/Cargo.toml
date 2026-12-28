@@ -1,6 +1,6 @@
 [package]
 name = "openbud-desktop"
-version = "2.0.0"
+version = "2.0.1"
 description = "OpenBud persistent local companion desktop app"
 edition = "2021"
 

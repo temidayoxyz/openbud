@@ -4,7 +4,7 @@ All notable changes to OpenBud are documented here, following
 [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [2.0.1](docs/releases/v2.0.1.md)
 
 - Fix HTTP 400 on prompt submission with OpenCode 2.6.7 while retaining support for 1.19.6. OpenBud switches formats only when OpenCode explicitly rejects a missing prompt field.
 - Support OpenCode 2.6.7 question forms, permission decisions and tool activity, including command exit codes.
