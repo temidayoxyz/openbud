@@ -4,6 +4,12 @@ All notable changes to OpenBud are documented here, following
 [Keep a Changelog](https://keepachangelog.com/) and
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.2](docs/releases/v2.0.2.md)
+
+- Restore the existing desktop window when OpenBud is launched again.
+- Select a free OpenCode port when 4096 is busy and allow more time for slow startup.
+- Supervise the native Windows OpenCode process when available so it exits with OpenBud.
+
 ## [2.0.1](docs/releases/v2.0.1.md)
 
 - Fix HTTP 400 on prompt submission with OpenCode 2.6.7 while retaining support for 1.19.6. OpenBud switches formats only when OpenCode explicitly rejects a missing prompt field.

@@ -17,13 +17,13 @@ OpenBud uses [OpenCode](https://opencode.ai/docs/) to run models and tools. Each
 
 ## Download
 
-| Platform | OpenBud 2.0.1 |
+| Platform | OpenBud 2.0.2 |
 | --- | --- |
 | Windows 10 or 11 · x64 | [Setup EXE][exe] · [MSI][msi] |
 | macOS | [Apple silicon DMG][arm] · [Intel DMG][intel] |
 | Linux · x64 | [AppImage][appimage] · [Debian / Ubuntu DEB][deb] · [Fedora RPM][rpm] |
 
-[Release notes and installation steps](https://github.com/temidayoxyz/openbud/releases/tag/v2.0.1) · [SHA-256 checksums][checksums] · [All releases](https://github.com/temidayoxyz/openbud/releases)
+[Release notes and installation steps](https://github.com/temidayoxyz/openbud/releases/tag/v2.0.2) · [SHA-256 checksums][checksums] · [All releases](https://github.com/temidayoxyz/openbud/releases)
 
 The installers are unsigned. The Mac builds are also unnotarized. Your operating system may warn you or block installation. Verify your download against the published checksums.
 
@@ -74,11 +74,11 @@ Open [127.0.0.1:4098](http://127.0.0.1:4098). The server embeds the web build an
 
 [MIT license](LICENSE)
 
-[exe]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_x64-setup.exe
-[msi]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_x64.msi
-[arm]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_aarch64.dmg
-[intel]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_x64.dmg
-[appimage]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_amd64.AppImage
-[deb]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_amd64.deb
-[rpm]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/OpenBud_2.0.1_amd64.rpm
-[checksums]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.1/SHA256SUMS.txt
+[exe]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_x64-setup.exe
+[msi]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_x64.msi
+[arm]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_aarch64.dmg
+[intel]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_x64.dmg
+[appimage]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_amd64.AppImage
+[deb]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_amd64.deb
+[rpm]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/OpenBud_2.0.2_amd64.rpm
+[checksums]: https://github.com/temidayoxyz/openbud/releases/download/v2.0.2/SHA256SUMS.txt
