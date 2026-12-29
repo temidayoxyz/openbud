@@ -135,6 +135,11 @@ impl OpenCodeClient {
                 let mut guard = self.child.lock().unwrap();
                 let (program, prefix) = resolve_opencode_program();
                 let mut cmd = Command::new(&program);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
                 cmd.args(&prefix)
                     .arg("serve")
                     .arg("--hostname")
@@ -175,11 +180,20 @@ impl OpenCodeClient {
                 return (false, Some(format!("opencode CLI unavailable: {}", err)));
             }
 
-            // Wait briefly for the server to bind
-            for _ in 0..10 {
+            // Cold starts can exceed three seconds on Windows. Give a live
+            // process time to initialize, but promptly reap a failed launch.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if self.health_check().await {
                     return (true, None);
+                }
+                let mut child = self.child.lock().unwrap();
+                let Some(process) = child.as_mut() else {
+                    return (false, Some("OpenCode stopped".into()));
+                };
+                if let Ok(Some(_)) = process.try_wait() {
+                    break;
                 }
             }
         }
@@ -633,6 +647,15 @@ fn resolve_opencode_program() -> (String, Vec<String>) {
                 .unwrap_or("")
                 .to_lowercase();
             if ext == "cmd" || ext == "bat" {
+                // Killing npm's cmd shim leaves its authenticated server
+                // holding the port. Supervise the CLI itself when available.
+                #[cfg(windows)]
+                if let Some(dir) = cand.parent() {
+                    let exe = dir.join("node_modules/@opencode/cli/bin/opencode.exe");
+                    if exe.is_file() {
+                        return (exe.to_string_lossy().into_owned(), Vec::new());
+                    }
+                }
                 return (
                     "cmd".to_string(),
                     vec!["/c".to_string(), cand.to_string_lossy().to_string()],

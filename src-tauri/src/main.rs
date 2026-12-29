@@ -10,6 +10,27 @@ use tauri::{
 use tauri_plugin_notification::NotificationExt;
 use tracing_subscriber::EnvFilter;
 
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+// A previous runtime or a separate OpenCode installation may own 4096.
+// Never send a desktop session to a server from another launch.
+fn runtime_port(preferred: u16) -> std::io::Result<u16> {
+    use std::net::{Ipv4Addr, TcpListener};
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, preferred)) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        }
+        other => other?,
+    };
+    Ok(listener.local_addr()?.port())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -18,6 +39,9 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // Prefer explicit paths and existing desktop databases before the platform default.
@@ -41,14 +65,13 @@ fn main() {
             };
 
             let (addr, engine) = tauri::async_runtime::block_on(async move {
-                start_server(app_data, workspace_dir, 4098, 4096).await
+                start_server(app_data, workspace_dir, 4098, runtime_port(4096)?).await
             })?;
 
             let handle = app.handle().clone();
             app.notification().on_action(move |action| {
                 if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                    show_main(&handle);
                     let body = action
                         .notification()
                         .and_then(|n| n.body())
@@ -113,12 +136,7 @@ fn main() {
             }
             tray.menu(&menu)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
-                    }
+                    "show" => show_main(app),
                     "quit" => {
                         engine_for_tray.shutdown();
                         app.exit(0);
@@ -131,4 +149,11 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running OpenBud desktop");
+}
+
+#[test]
+fn occupied_runtime_port_is_left_alone() {
+    let existing = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = existing.local_addr().unwrap().port();
+    assert_ne!(runtime_port(port).unwrap(), port);
 }
